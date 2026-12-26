@@ -100,6 +100,15 @@ Specifies the NPU architecture for CATLASS Python.
 
 ## Diagnostics
 
+### `CATLASS_PYTHON_PROF_INFO`
+
+Controls profiling reports for all CATLASS Python operators in the current process. Reporting is disabled by default. If you change this environment variable, start a new process for the change to take effect.
+
+- Set the variable to `1`, `true`, `yes`, `on`, or `y` to enable reporting. Parsing ignores case and leading and trailing whitespace.
+- Leaving the variable unset or using any other value disables reporting.
+
+When reporting is enabled, CATLASS Python works with the profiling tool to collect tensor metadata.
+
 ### `CATLASS_DSL_VERBOSE_ERRORS`
 
 Controls whether to output detailed frontend error diagnostics.

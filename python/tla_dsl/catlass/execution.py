@@ -48,7 +48,9 @@ from .bc_compile import (
     get_bc_paths as _get_bc_paths,
     system_counter_build_id as _system_counter_build_id,
 )
+from .base_dsl.runtime import op_profiling
 from .base_dsl.typing import Numeric, _signaling_nan_bits
+from .base_dsl.utils import _env_truthy
 from .compiler_bridge import (
     BridgeDiagnostic,
     BridgeLoweringError,
@@ -463,6 +465,7 @@ def _compile_kernel(
     cache_dir = compile_option.cache_dir or _default_cache_dir()
     lowered_argument_trees = lowered.argument_trees
     original_signature = BaseDSL()._get_signature(fn)
+    annotation_globals = getattr(fn, "__globals__", None) if op_profiling.PROF_INFO_ENABLED else None
 
     # Only a specialized module with communication ops needs the optional plugin and SHMEM BC.
     pipeline_extension = None
@@ -539,6 +542,7 @@ def _compile_kernel(
                             cached_memory,
                             argument_trees=lowered_argument_trees,
                             original_signature=original_signature,
+                            annotation_globals=annotation_globals,
                         )
                     else:
                         try:
@@ -591,6 +595,7 @@ def _compile_kernel(
                                     uses_dynamic_ub_size=bool(cached.get("uses_dynamic_ub_size", False)),
                                     argument_trees=lowered_argument_trees,
                                     original_signature=original_signature,
+                                    annotation_globals=annotation_globals,
                                     cache_manifest_generation=manifest_generation,
                                 )
                         except (OSError, KeyError, TypeError, ValueError, TlaKernelCompileError) as exc:
@@ -819,6 +824,7 @@ def _compile_kernel(
         uses_dynamic_ub_size=lowering_result.uses_dynamic_ub_size,
         argument_trees=lowered_argument_trees,
         original_signature=original_signature,
+        annotation_globals=annotation_globals,
     )
     with _cache_artifact_lock(artifact_dir):
         _drop_memory_cached_function(cache_key)
@@ -891,6 +897,7 @@ def _new_jit_compiled_function(
     original_signature: inspect.Signature | None = None,
     kernel_binary_data: bytes | None = None,
     cache_manifest_generation: str | None = None,
+    annotation_globals: Mapping[str, Any] | None = None,
 ) -> "JitCompiledFunction":
     """Build a compiled function from validated, device-independent state."""
     from .base_dsl.jit_executor import (
@@ -908,41 +915,43 @@ def _new_jit_compiled_function(
     if runtime_metadata.entrypoint != entrypoint or runtime_metadata.kernel_mode != compile_option.kernel_mode:
         raise TlaUnsupportedAbiError("runtime metadata does not match the launch entrypoint or core type")
     print_metadata = runtime_metadata.tensor_records if runtime_metadata.uses_tensor_print else None
-
-    return JitCompiledFunction(
-        jit_module=JitModule(
-            kernel_binary_path=kernel_binary_path,
-            kernel_binary_data=kernel_binary_data,
-            entrypoint=entrypoint,
-            kernel_mode=compile_option.kernel_mode,
-            execution_args=ExecutionArgs(
-                original_signature=original_signature,
-                kernel_abi=kernel_abi,
-                abi_packer=abi_packer,
-                argument_trees=(None if argument_trees is None else tuple(argument_trees)),
-            ),
-            print_config=_PrintLaunchConfig(
-                uses_scalar_print=runtime_metadata.uses_scalar_print,
-                mixed_core=runtime_metadata.is_mixed,
-                aiv_subblock_count=runtime_metadata.aiv_subblock_count,
-                print_metadata=print_metadata,
-                print_helper_core=runtime_metadata.print_helper_core,
-                print_tensor_position=(
-                    runtime_metadata.local_print_positions[0] if runtime_metadata.local_print_positions else None
-                ),
-                simt_print_formats=(
-                    bytes.fromhex(runtime_metadata.simt_print_formats)
-                    if runtime_metadata.simt_print_formats is not None
-                    else None
-                ),
-                print_argument_layout=runtime_metadata.print_argument_layout,
-                tensor_tags=runtime_metadata.tensor_tags,
-            ),
-            ub_static_bytes=ub_static_bytes,
-            ub_programmable_bytes=ub_programmable_bytes,
-            ub_dynamic_base=ub_dynamic_base,
-            uses_dynamic_ub_size=uses_dynamic_ub_size,
+    jit_module = JitModule(
+        kernel_binary_path=kernel_binary_path,
+        kernel_binary_data=kernel_binary_data,
+        entrypoint=entrypoint,
+        kernel_mode=compile_option.kernel_mode,
+        execution_args=ExecutionArgs(
+            original_signature=original_signature,
+            kernel_abi=kernel_abi,
+            abi_packer=abi_packer,
+            argument_trees=(None if argument_trees is None else tuple(argument_trees)),
         ),
+        print_config=_PrintLaunchConfig(
+            uses_scalar_print=runtime_metadata.uses_scalar_print,
+            mixed_core=runtime_metadata.is_mixed,
+            aiv_subblock_count=runtime_metadata.aiv_subblock_count,
+            print_metadata=print_metadata,
+            print_helper_core=runtime_metadata.print_helper_core,
+            print_tensor_position=(
+                runtime_metadata.local_print_positions[0] if runtime_metadata.local_print_positions else None
+            ),
+            simt_print_formats=(
+                bytes.fromhex(runtime_metadata.simt_print_formats)
+                if runtime_metadata.simt_print_formats is not None
+                else None
+            ),
+            print_argument_layout=runtime_metadata.print_argument_layout,
+            tensor_tags=runtime_metadata.tensor_tags,
+        ),
+        ub_static_bytes=ub_static_bytes,
+        ub_programmable_bytes=ub_programmable_bytes,
+        ub_dynamic_base=ub_dynamic_base,
+        uses_dynamic_ub_size=uses_dynamic_ub_size,
+    )
+    if op_profiling.PROF_INFO_ENABLED:
+        jit_module = jit_module.with_profiling(annotation_globals)
+    return JitCompiledFunction(
+        jit_module=jit_module,
         artifacts=JitFunctionArtifacts(
             MLIR=tlair_mlir,
             LLVM=lowered_llvm,
@@ -961,6 +970,7 @@ def _new_jit_compiled_function_from_cached(
     *,
     argument_trees: Sequence[Any | None],
     original_signature: inspect.Signature,
+    annotation_globals: Mapping[str, Any] | None = None,
 ) -> "JitCompiledFunction":
     """Reuse compiled artifacts while binding the current Python arguments."""
     from .base_dsl.jit_executor import JitCompiledFunction
@@ -971,8 +981,11 @@ def _new_jit_compiled_function_from_cached(
         signature=None,
         argument_trees=tuple(argument_trees),
     )
+    jit_module = replace(cached.jit_module, execution_args=execution_args)
+    if op_profiling.PROF_INFO_ENABLED:
+        jit_module = jit_module.with_profiling(annotation_globals)
     return JitCompiledFunction(
-        jit_module=replace(cached.jit_module, execution_args=execution_args),
+        jit_module=jit_module,
         artifacts=cached.artifacts,
         cache_manifest_generation=getattr(cached, "cache_manifest_generation", None),
     )
@@ -2881,11 +2894,6 @@ def _kernel_abi_from_manifest(
 ) -> KernelAbiLayout:
     layout, _ = _prepared_kernel_abi_from_manifest(manifest, expected_entrypoint=expected_entrypoint)
     return layout
-
-
-def _env_truthy(name: str, *, default: str) -> bool:
-    value = os.getenv(name, default).strip().lower()
-    return value in {"1", "true", "yes", "on", "y"}
 
 
 from .base_dsl.runtime.ascend import (  # noqa: E402

@@ -153,8 +153,10 @@ msprof op simulator --soc-version=Ascendxxxyy --core-id=0 --kernel-name=basic_mi
 
 ### msprof 使用示例
 
+在仓库根目录运行以下命令，通过环境变量 [`CATLASS_PYTHON_PROF_INFO`](../core_concepts/env_vars.md#catlass_python_prof_info) 为本次运行张量信息上报。注意，使用 `msProf` 采集工具级别低于 L1 时 (`--task-time=l0`) 也不会有信息上报。
+
 ```bash
-msprof --application="python examples/python/tla_dsl/tla/kernel/matmul/basic_mixed/basic_mixed.py"
+CATLASS_PYTHON_PROF_INFO=1 msprof --application="python examples/python/tla_dsl/tla/kernel/matmul/basic_mixed/basic_mixed.py"
 ```
 
 | 参数 | 说明 | 示例 |

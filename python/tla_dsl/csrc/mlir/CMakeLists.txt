@@ -288,7 +288,7 @@ add_subdirectory(tools/tla-compile)
 add_subdirectory(python)
 
 # Convenience target: build all compiler tools.
-add_custom_target(tla-compiler DEPENDS TlaCompile _tla_type_bridge_native)
+add_custom_target(tla-compiler DEPENDS TlaCompile _tla_type_bridge_native _tla_op_profiling)
 
 if(CATLASS_DSL_ENABLE_DIST)
   add_subdirectory(tla_dist)

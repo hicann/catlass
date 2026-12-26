@@ -13,12 +13,13 @@ from __future__ import annotations
 import inspect
 import struct
 import threading
-from dataclasses import dataclass, field, fields, is_dataclass
-from functools import lru_cache
+from dataclasses import dataclass, field, fields, is_dataclass, replace
+from functools import lru_cache, partial
 from numbers import Integral
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Mapping, Sequence
 
+from .runtime import op_profiling
 from .runtime.print_config import _PrintLaunchConfig
 
 if TYPE_CHECKING:
@@ -255,6 +256,7 @@ class ExecutionArgs:
         launch_args: Sequence[Any],
         *,
         scratch: Any | None = None,
+        rectified: bool = False,
     ) -> bytes:
         """Pack ``launch_args`` into the Ascend host launch byte buffer.
 
@@ -262,6 +264,7 @@ class ExecutionArgs:
         ``abi_packer``) is given, packing goes through the incremental path that
         reuses a persistent buffer.  It is byte-identical to the default path;
         callers pass it only on the steady-state, non-print launch path.
+        Set ``rectified`` for the adapted leaves shared with profiling.
         """
         from .. import execution as execution_mod
 
@@ -271,12 +274,27 @@ class ExecutionArgs:
             )
         # Plain leaves already occupy their ABI positions. The packer checks
         # count, pointer/scalar kinds and scalar ranges without tree replay.
+        if not rectified:
+            launch_args = (
+                self._adapt_launch_args(launch_args)
+                if self._direct_abi_arguments
+                else self.get_rectified_args(launch_args)
+            )
+        if self.abi_packer is not None:
+            return execution_mod._pack_launch_args_prepared(launch_args, self.abi_packer, scratch=scratch)
+        return execution_mod._pack_launch_args(launch_args, self.kernel_abi)
+
+    def generate_launch_payload_with_args(
+        self,
+        launch_args: Sequence[Any],
+        *,
+        scratch: Any | None = None,
+    ) -> tuple[bytes, Sequence[Any]]:
+        """Share the adapted leaves with profiling without running adapters twice."""
         rectified = (
             self._adapt_launch_args(launch_args) if self._direct_abi_arguments else self.get_rectified_args(launch_args)
         )
-        if self.abi_packer is not None:
-            return execution_mod._pack_launch_args_prepared(rectified, self.abi_packer, scratch=scratch)
-        return execution_mod._pack_launch_args(rectified, self.kernel_abi)
+        return self.generate_launch_payload(rectified, scratch=scratch, rectified=True), rectified
 
 
 @dataclass(frozen=True)
@@ -295,6 +313,26 @@ class JitModule:
     ub_dynamic_base: int = -1
     uses_dynamic_ub_size: bool = False
     kernel_binary_data: bytes | None = None
+    profiling_spec: op_profiling.ProfilingSpec | None = None
+    _profiling_dtype_key: op_profiling.DtypeKey | None = field(default=None, repr=False, compare=False)
+
+    def with_profiling(self, annotation_globals: Mapping[str, Any] | None) -> JitModule:
+        """Rebind the current signature while retaining compatible static profiling data."""
+        if not op_profiling.PROF_INFO_ENABLED:
+            return self
+
+        args = self.execution_args
+        key = op_profiling.dtype_key(args.argument_trees) if args.signature is not None else None
+        spec = op_profiling.ProfilingSpec.for_kernel(
+            entrypoint=self.entrypoint,
+            kernel_mode=self.kernel_mode,
+            mix_ratio=self.print_config.aiv_subblock_count,
+            signature=args.signature,
+            argument_trees=args.argument_trees,
+            annotation_globals=annotation_globals,
+            cached_spec=self.profiling_spec if key == self._profiling_dtype_key else None,
+        )
+        return replace(self, profiling_spec=spec, _profiling_dtype_key=key)
 
 
 def _has_dynamic_region(module: "JitModule") -> bool:
@@ -406,6 +444,7 @@ def _submit_launch(
     print_config: Any,
     device_id: int,
     batch_schedule: bool = False,
+    profiling: op_profiling.ProfilingSpec | None = None,
 ) -> None:
     try:
         execution_mod.launch_kernel(
@@ -414,7 +453,8 @@ def _submit_launch(
             block_num=block_num,
             payload=payload,
             dyn_ubuf_bytes=dyn_ubuf_bytes,
-            **({"batch_schedule": True} if batch_schedule else {}),
+            batch_schedule=batch_schedule,
+            profiling=profiling,
             print_config=print_config,
             device_id=device_id,
         )
@@ -437,6 +477,11 @@ def _submit_launch(
             f"which the compiler's figure need not match. Retry with a "
             f"smaller ub=."
         ) from exc
+
+
+def _submit_launch_with_capture(execution_mod: Any, **kwargs: Any) -> str:
+    """Only the legacy tensor renderer needs a deferred submission."""
+    return execution_mod._capture_c_stdout(partial(_submit_launch, execution_mod, **kwargs))
 
 
 class _TlaFastLaunchPlan:
@@ -576,10 +621,35 @@ def _run_fast_launch(
         dyn_ubuf_bytes=plan.base_dyn_ubuf_bytes,
         ub_programmable_bytes=plan.ub_programmable_bytes,
         print_config=plan.module.print_config,
+        profiling=_launch_profiling(plan.module, rectified, launch_kwargs) if op_profiling.PROF_INFO_ENABLED else None,
         device_id=plan.device,
         batch_schedule=batch_schedule,
     )
     return plan.result
+
+
+def _launch_profiling(
+    module: JitModule,
+    launch_args: Sequence[Any],
+    launch_kwargs: Mapping[str, Any],
+) -> op_profiling.ProfilingSpec | None:
+    """Reuse the static spec for L0 and bind the already adapted leaves for L1."""
+    spec = getattr(module, "profiling_spec", None)
+    if spec is None:
+        return None
+    level = op_profiling.profiling_level()
+    if level < 0:
+        return None
+    kernel_name = str(launch_kwargs.get("op_name") or module.entrypoint)
+    if level == 0:
+        return spec if kernel_name == spec.kernel_name else replace(spec, kernel_name=kernel_name)
+    return replace(
+        spec,
+        kernel_name=kernel_name,
+        profiling_tensors=lambda: op_profiling.collect_runtime_tensors(
+            module.execution_args, launch_args, spec.directions, spec.dtype_lists, rectified=True
+        ),
+    )
 
 
 class JitExecutor:
@@ -591,6 +661,8 @@ class JitExecutor:
 
         self.jit_module = jit_module
         self.device = int(current_device())
+        if op_profiling.PROF_INFO_ENABLED:
+            op_profiling._bridge()
         execution_mod.load_acl()
         load_kwargs: dict[str, Any] = {
             "entrypoint": jit_module.entrypoint,
@@ -627,8 +699,7 @@ class JitExecutor:
         """Launch using this executor's prepared binary state."""
         # Steady-state non-print fast path (plan built in __init__).  A non-zero
         # ub= or a missing plan (hand-built executor / print config) falls
-        # through to the legacy path below, which stays as the oracle and keeps
-        # every print branch exactly as written.
+        # through to the general path, which also handles print capture.
         plan = getattr(self, "_fast_plan", None)
         raw_ub = launch_kwargs.get("ub")
         if plan is not None and (raw_ub is None or (type(raw_ub) is int and raw_ub == 0)):
@@ -642,6 +713,18 @@ class JitExecutor:
                 batch_schedule=batch_schedule,
             )
 
+        return self._run_launch(launch_args, block_num, args, launch_kwargs, raw_ub, batch_schedule)
+
+    def _run_launch(
+        self,
+        launch_args: Sequence[Any],
+        block_num: int | None,
+        args: Sequence[Any] | None,
+        launch_kwargs: Mapping[str, Any],
+        raw_ub: Any,
+        batch_schedule: bool,
+    ) -> TlaExecutionResult:
+        """Launch kernels with nested arguments, explicit UB sizes or print support."""
         from .. import execution as execution_mod
         from .runtime.ascend_stream_adapter import current_device
 
@@ -684,7 +767,11 @@ class JitExecutor:
         scratch = None
         if pack_host_size and pack_local is not None and not (uses_tensor_print or print_config.print_argument_layout):
             scratch = _thread_launch_scratch(execution_mod, self, pack_host_size)
-        payload = module.execution_args.generate_launch_payload(args, scratch=scratch)
+        profiling_enabled = op_profiling.PROF_INFO_ENABLED
+        if profiling_enabled:
+            payload, rectified = module.execution_args.generate_launch_payload_with_args(args, scratch=scratch)
+        else:
+            payload = module.execution_args.generate_launch_payload(args, scratch=scratch)
         if getattr(module, "uses_dynamic_ub_size", False):
             payload += struct.pack("<Q", requested_ub_bytes)
         if not print_config.print_argument_layout:
@@ -723,20 +810,6 @@ class JitExecutor:
 
             stream = as_stream(raw_stream, device=self.device)
 
-        def launch() -> None:
-            _submit_launch(
-                execution_mod,
-                function_handle=self.function_handle,
-                stream=stream,
-                block_num=block_num,
-                payload=payload,
-                dyn_ubuf_bytes=dyn_ubuf_bytes,
-                ub_programmable_bytes=getattr(module, "ub_programmable_bytes", 0),
-                print_config=print_config,
-                device_id=self.device,
-                batch_schedule=batch_schedule,
-            )
-
         # The legacy Tensor-only renderer captures stdout and emits only Tensor
         # lines. Shared launches already validate each record in the transport;
         # capturing them here would silently discard scalar and SIMT output.
@@ -748,9 +821,24 @@ class JitExecutor:
                 or print_config.print_helper_core == "both"
             )
         ):
-            launch()
+            submit: Callable[..., str | None] = _submit_launch
         else:
-            native_output = execution_mod._capture_c_stdout(launch)
+            submit = _submit_launch_with_capture
+
+        native_output = submit(
+            execution_mod,
+            function_handle=self.function_handle,
+            stream=stream,
+            block_num=block_num,
+            payload=payload,
+            dyn_ubuf_bytes=dyn_ubuf_bytes,
+            ub_programmable_bytes=getattr(module, "ub_programmable_bytes", 0),
+            print_config=print_config,
+            profiling=_launch_profiling(module, rectified, launch_kwargs) if profiling_enabled else None,
+            device_id=self.device,
+            batch_schedule=batch_schedule,
+        )
+        if native_output is not None:
             print_block_count = execution_mod._checked_print_tensor_block_count(block_num)
             helper_core = print_config.print_helper_core
             assert helper_core is not None

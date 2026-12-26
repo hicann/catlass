@@ -153,8 +153,10 @@ Although CATLASS only provides single-operator call examples, the single-operato
 
 ### msprof Usage Example
 
+Run the following command from the repository root to set [`CATLASS_PYTHON_PROF_INFO`](../core_concepts/env_vars.md#catlass_python_prof_info) and enable tensor reporting for this run. Even with this variable enabled, CATLASS Python does not report tensor information when the msprof collection level is below L1 (`--task-time=l0`).
+
 ```bash
-msprof --application="python examples/python/tla_dsl/tla/kernel/matmul/basic_mixed/basic_mixed.py"
+CATLASS_PYTHON_PROF_INFO=1 msprof --application="python examples/python/tla_dsl/tla/kernel/matmul/basic_mixed/basic_mixed.py"
 ```
 
 | Parameter | Description | Example |

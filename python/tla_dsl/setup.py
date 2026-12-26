@@ -219,12 +219,23 @@ class CMakeBuild(build_ext):
         if not installed_catlass.is_dir():
             raise RuntimeError(f"cmake --install produced no catlass/ tree at {installed_catlass}")
 
+        package_dir = PROJECT_ROOT / "catlass" if self._inplace else extension_dir
+        installed_files = set((build_dir / "install_manifest.txt").read_text().splitlines())
+        ext_suffix = sysconfig.get_config_var("EXT_SUFFIX")
+        # Validate both extensions before replacing any files in the package.
+        # The profiling extension ships with the package and is imported on demand.
+        extensions = (
+            installed_catlass / f"_tla_type_bridge_native{ext_suffix}",
+            installed_catlass / f"_tla_op_profiling{ext_suffix}",
+        )
+        for src in extensions:
+            if str(src) not in installed_files or not src.is_file():
+                raise RuntimeError(f"cmake --install did not produce required extension: {src}")
+
         # The install prefix can still contain a plugin from an earlier ON build.
         # Only publish files installed by this invocation of CMake.
-        plugin = Path("tla_dist") / f"_pipeline{sysconfig.get_config_var('EXT_SUFFIX')}"
+        plugin = Path("tla_dist") / f"_pipeline{ext_suffix}"
         dist_files = (plugin, Path("tla_dist/RemoteCopyTypes.inc"))
-        package_dir = PROJECT_ROOT / "catlass" if self._inplace else extension_dir
-        installed_files = (build_dir / "install_manifest.txt").read_text().splitlines()
         if str(installed_catlass / plugin) in installed_files:
             for file in dist_files:
                 self._install(installed_catlass / file, package_dir / file)
@@ -237,15 +248,13 @@ class CMakeBuild(build_ext):
             if dist_sources.is_dir():
                 shutil.rmtree(dist_sources)
 
+        for src in extensions:
+            self._install(src, package_dir / src.name)
+
         if not self._inplace:
             # Copy cmake install artifacts INTO the setuptools wheel staging dir.
             # Do NOT replace extension_dir — setuptools already populated it with
             # Python source files (__init__.py etc.) via normal package discovery.
-            so_files = list(installed_catlass.glob("_tla_type_bridge_native*.so"))
-            if not so_files:
-                raise RuntimeError(f"_tla_type_bridge_native*.so not found in {installed_catlass}")
-            for so in so_files:
-                self._install(so, extension_dir / so.name)
             for subdir in ("_mlir", "csrc", "include"):
                 src = installed_catlass / subdir
                 if src.is_dir():
@@ -255,9 +264,6 @@ class CMakeBuild(build_ext):
             mlir_src = installed_catlass / "_mlir"
             if mlir_src.is_dir():
                 self._install(mlir_src, PROJECT_ROOT / "catlass" / "_mlir")
-            so_files = list(installed_catlass.glob("_tla_type_bridge_native*.so"))
-            if so_files:
-                self._install(so_files[0], PROJECT_ROOT / "catlass" / so_files[0].name)
 
     def _get_build_directory(
         self,

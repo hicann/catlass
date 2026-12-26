@@ -64,10 +64,27 @@ set_target_properties(_tla_type_bridge_native PROPERTIES
   BUILD_WITH_INSTALL_RPATH ON
 )
 
+# The runtime imports the profiling module on demand and loads libprofapi dynamically.
+Python3_add_library(_tla_op_profiling MODULE
+  ${PROJECT_SOURCE_DIR}/../runtime/op_profiler.cpp WITH_SOABI
+)
+target_include_directories(_tla_op_profiling PRIVATE
+  ${ASCEND_HOME_PATH}/include
+  ${ASCEND_HOME_PATH}/pkg_inc
+  ${CATLASS_DSL_PYBIND11_INCLUDE_DIRS}
+)
+if(pybind11_FOUND)
+  target_link_libraries(_tla_op_profiling PRIVATE pybind11::headers)
+endif()
+target_link_libraries(_tla_op_profiling PRIVATE ${CMAKE_DL_LIBS})
+set_target_properties(_tla_op_profiling PROPERTIES
+  LIBRARY_OUTPUT_DIRECTORY ${CATLASS_DSL_PYTHON_PACKAGE_OUTPUT_DIR}
+)
+
 # Install into the cmake install prefix so setup.py can copy to the wheel
 # from a single location (build→install→wheel pattern).
 install(
-  TARGETS _tla_type_bridge_native
+  TARGETS _tla_type_bridge_native _tla_op_profiling
   LIBRARY DESTINATION catlass
   COMPONENT catlass_wheel
 )

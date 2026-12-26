@@ -22,6 +22,19 @@ from abc import ABC
 from typing import Any
 
 from ..address_space import AddressSpace
+from .tensor_direction import TlaTensorDirection
+
+
+class TensorDirectionAnnotation:
+    """Compile-time direction annotation carried by ``Tensor[tla.Input]``."""
+
+    __slots__ = ("direction",)
+
+    def __init__(self, direction: TlaTensorDirection) -> None:
+        self.direction = direction
+
+    def __repr__(self) -> str:
+        return f"TensorDirectionAnnotation({self.direction!r})"
 
 
 class Tensor(ABC):
@@ -36,13 +49,24 @@ class Tensor(ABC):
     properties backed by private fields (host runtime tensors) or MLIR values (IR tensors).
     """
 
-    def __class_getitem__(cls, args: tuple[Any, ...] | Any) -> TypedTensor:
+    def __class_getitem__(cls, args: tuple[Any, ...] | Any) -> TypedTensor | TensorDirectionAnnotation:
         if not isinstance(args, tuple):
             args = (args,)
-        if len(args) < 3:
+        if len(args) == 1 and isinstance(args[0], TlaTensorDirection):
+            return TensorDirectionAnnotation(args[0])
+        direction: TlaTensorDirection | None = None
+        remaining: list[Any] = []
+        for arg in args:
+            if isinstance(arg, TlaTensorDirection):
+                if direction is not None:
+                    raise TypeError("Tensor direction can be specified only once")
+                direction = arg
+            else:
+                remaining.append(arg)
+        if len(remaining) < 3:
             raise TypeError("Tensor[dtype, shape, stride, ...] requires at least three arguments")
-        dtype, shape, stride = args[0], args[1], args[2]
-        extras = args[3:]
+        dtype, shape, stride = remaining[0], remaining[1], remaining[2]
+        extras = remaining[3:]
         origin_shape = extras[0] if len(extras) >= 1 else None
         coord = extras[1] if len(extras) >= 2 else None
         addrspace = extras[2] if len(extras) >= 3 else AddressSpace.gm
@@ -57,6 +81,7 @@ class Tensor(ABC):
             addrspace=addrspace,
             layout_tag=layout_tag,
             ptr_alignment=ptr_alignment,
+            direction=direction,
         )
 
     @property
@@ -119,6 +144,7 @@ class TypedTensor:
         addrspace: Any = AddressSpace.gm,
         layout_tag: Any | None = None,
         ptr_alignment: int | None = None,
+        direction: TlaTensorDirection | None = None,
     ) -> None:
         self._dtype = dtype
         self._shape = shape
@@ -128,6 +154,7 @@ class TypedTensor:
         self._addrspace = addrspace
         self._layout_tag = layout_tag
         self._ptr_alignment = ptr_alignment
+        self._direction = direction
 
     @property
     def element_type(self) -> Any:
@@ -157,6 +184,10 @@ class TypedTensor:
     def layout_tag(self) -> Any:
         return self._layout_tag
 
+    @property
+    def direction(self) -> TlaTensorDirection | None:
+        return self._direction
+
     def isinstance(self, other: object) -> bool:
         if not isinstance(other, Tensor):
             return False
@@ -180,4 +211,4 @@ class TypedTensor:
         return f"TypedTensor<{self._dtype}, {self._shape}, {self._stride}>"
 
 
-__all__ = ["Tensor", "TypedTensor"]
+__all__ = ["Tensor", "TensorDirectionAnnotation", "TypedTensor"]

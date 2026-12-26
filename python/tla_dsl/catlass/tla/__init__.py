@@ -39,6 +39,13 @@ from .tensor import (
     normalize_tile_view_coord as normalize_tile_view_coord,
     scale_tile_coord_by_shape as scale_tile_coord_by_shape,
 )
+from .tensor_direction import (
+    InOut as InOut,
+    Input as Input,
+    Output as Output,
+    TlaTensorDirection as TlaTensorDirection,
+    Workspace as Workspace,
+)
 from .typing import Tensor as Tensor, TypedTensor as TypedTensor
 
 sys.modules[f"{__name__}.params"] = params
@@ -48,6 +55,11 @@ _EXPLICIT_EXPORTS = (
     "ceil_div",
     "Tensor",
     "TypedTensor",
+    "TlaTensorDirection",
+    "Input",
+    "Output",
+    "InOut",
+    "Workspace",
     "DlpackBridgeError",
     "export_dlpack_capsule",
     "from_dlpack",

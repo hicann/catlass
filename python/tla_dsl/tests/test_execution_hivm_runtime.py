@@ -5066,6 +5066,8 @@ def test_execute_kernel_uses_typed_launch_payload(monkeypatch, tmp_path) -> None
             "dyn_ubuf_bytes": 0,
             "print_config": _PrintLaunchConfig(),
             "device_id": 7,
+            "batch_schedule": False,
+            "profiling": None,
         },
     ) in launches
 
@@ -5100,6 +5102,8 @@ def test_execute_kernel_conveys_scalar_print_intent_to_loader(
             "dyn_ubuf_bytes": 0,
             "print_config": _PrintLaunchConfig(uses_scalar_print=True),
             "device_id": 7,
+            "batch_schedule": False,
+            "profiling": None,
         }
     ]
 
@@ -5151,6 +5155,8 @@ def test_execute_kernel_uses_empty_payload_for_zero_arg(monkeypatch, tmp_path) -
             "dyn_ubuf_bytes": 0,
             "print_config": _PrintLaunchConfig(),
             "device_id": 7,
+            "batch_schedule": False,
+            "profiling": None,
         },
     ) in launches
 
@@ -5208,6 +5214,21 @@ def _runtime_cached_compiled_function(
         kernel_binary_path=tmp_path / f"{cache_key}.o",
         kernel_abi=_kernel_abi(total_size=0),
     )
+
+
+def test_disabled_profiling_skips_jit_and_cache_binding(monkeypatch, tmp_path) -> None:
+    import inspect
+
+    def unexpected(*_args, **_kwargs):
+        pytest.fail("disabled profiling must skip module binding")
+
+    monkeypatch.setattr(jit_executor_mod.op_profiling, "PROF_INFO_ENABLED", False)
+    monkeypatch.setattr(jit_executor_mod.JitModule, "with_profiling", unexpected)
+    compiled = _runtime_cached_compiled_function(tmp_path, cache_key="disabled")
+    cached = execution._new_jit_compiled_function_from_cached(
+        compiled, argument_trees=(), original_signature=inspect.signature(lambda: None)
+    )
+    assert compiled.jit_module.profiling_spec is cached.jit_module.profiling_spec is None
 
 
 def test_jit_compiled_function_owns_one_lazy_executor(monkeypatch, tmp_path) -> None:

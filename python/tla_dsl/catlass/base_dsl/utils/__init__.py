@@ -9,3 +9,10 @@
 # -----------------------------------------------------------------------------------------------------------
 
 """Utility helpers for Tla base DSL frontend lowering."""
+
+import os
+
+
+def _env_truthy(name: str, *, default: str) -> bool:
+    value = os.getenv(name, default).strip().lower()
+    return value in {"1", "true", "yes", "on", "y"}

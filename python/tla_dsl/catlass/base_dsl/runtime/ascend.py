@@ -16,11 +16,16 @@ Module-level ``load_binary`` / ``launch_kernel``.
 from __future__ import annotations
 
 import ctypes
+import warnings
+from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from types import ModuleType
 
 from ...execution import TlaRuntimeUnavailableError
+from ..ast_helpers import DSLOptimizationWarning
+from . import op_profiling
 from .print_config import _PrintLaunchConfig
 
 # acl_rt.h — PyACL does not export these macros; pass numeric literals.
@@ -175,6 +180,31 @@ def _launch_config(dyn_ubuf_bytes: int, *, batch_schedule: bool = False) -> list
     return config
 
 
+def _profiled_launch(
+    launch: Callable[..., int],
+    profiling: op_profiling.ProfilingSpec,
+    block_num: int,
+    *args: object,
+) -> int:
+    """Measure only the ACL call. The caller handles ACL errors on both paths."""
+    begin = op_profiling.profiler_time()
+    ret = launch(*args)
+    if not begin:
+        return ret
+    end = op_profiling.profiler_time()
+    if int(ret) != 0:
+        return ret
+    try:
+        op_profiling.report_profile(profiling, block_num=block_num, begin=begin, end=end)
+    except Exception as exc:
+        warnings.warn(
+            f"profiling report failed: {exc}",
+            category=DSLOptimizationWarning,
+            stacklevel=2,
+        )
+    return ret
+
+
 def launch_kernel(
     *,
     function_handle: int,
@@ -185,10 +215,15 @@ def launch_kernel(
     batch_schedule: bool = False,
     print_config: _PrintLaunchConfig = _PrintLaunchConfig(),
     device_id: int | None = None,
+    profiling: op_profiling.ProfilingSpec | None = None,
 ) -> None:
     """Launch via PyACL ``acl.rt.launch_kernel_with_host_args`` (Host args blob).
 
     ``cfg`` / ``placeHolderArray`` must be lists (``None`` fails PyACL parse).
+
+    When ``profiling`` carries a compiled profiling plan, the launch start time
+    is captured before the ACL call and the profiler reports the op and its
+    tensor metadata after the launch.
     """
     uses_scalar_print = print_config.uses_scalar_print
     uses_tensor_print = print_config.uses_tensor_print
@@ -204,12 +239,17 @@ def launch_kernel(
     block_num = int(block_num)
     cfg = _launch_config(dyn_ubuf_bytes, batch_schedule=batch_schedule)
 
+    if profiling is None or not op_profiling.PROF_INFO_ENABLED:
+        launch = acl.rt.launch_kernel_with_host_args
+    else:
+        launch = partial(_profiled_launch, acl.rt.launch_kernel_with_host_args, profiling, block_num)
+
     def _acl_launch(launch_payload: bytes) -> None:
         # Empty payload still needs a non-null host buffer (8-byte pad).
         launch_payload = launch_payload or (b"\x00" * ctypes.sizeof(ctypes.c_uint64))
         host_buf = (ctypes.c_uint8 * len(launch_payload)).from_buffer_copy(launch_payload)
         check_acl_errors(
-            acl.rt.launch_kernel_with_host_args(
+            launch(
                 int(function_handle),
                 int(block_num),
                 int(stream),
