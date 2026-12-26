@@ -36,6 +36,7 @@ from .direct import (
     wait,
     wait_op,
 )
+from .mem import get_peer_tensor
 from .rma import (
     g,
     get_block,
@@ -65,6 +66,7 @@ __all__ = [
     "get_nbi",
     "get_nbi_block",
     "get_nbi_warp",
+    "get_peer_tensor",
     "get_warp",
     "my_pe",
     "n_pes",

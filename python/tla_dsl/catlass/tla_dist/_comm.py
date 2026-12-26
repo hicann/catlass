@@ -62,7 +62,7 @@ def _as_integer_value(name: str, value: Any, dtype: type[Numeric] = Int32, *, lo
 
 def _require_scalar_region(name: str) -> None:
     _core._require_frontend_state(name)
-    _runtime._require_enclosing_region(name, "vector")
+    _runtime._require_enclosing_region(name, "vector", qualified=True)
     if _runtime._has_enclosing_region("vec.func"):
         raise TlaLoweringError(f"{name} requires the scalar body of tla.vector()")
 
@@ -70,7 +70,7 @@ def _require_scalar_region(name: str) -> None:
 def _require_scalar_or_simt_region(name: str, *, simt_only: bool = False) -> bool:
     """Require a scalar body of tla.vector() or a SIMT function within it. Return True for SIMT."""
     _core._require_frontend_state(name)
-    _runtime._require_enclosing_region(name, "vector")
+    _runtime._require_enclosing_region(name, "vector", qualified=True)
     simt = _runtime._in_simt_vec_func()
     if not simt and (_runtime._has_enclosing_region("vec.func") or simt_only):
         raise TlaLoweringError(f"{name} requires a SIMT vector function")

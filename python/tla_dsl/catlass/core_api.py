@@ -5851,7 +5851,12 @@ def _emit_tile_view(
         }
         tile_shape_tree = _components_to_index_tree(shape._components)
         tile_coord_tree = _components_to_index_tree(coord._components)
-        shape_meta = _metadata_from_type_tree(view_ty.shape, list(_flatten_tla_tuple(tile_shape_tree)))
+        # Tile sizes are logical dimensions, including the static ones.
+        # Packed views expose the corresponding nested physical shape.
+        shape_meta = tile_shape_tree
+        if view_ty.layout_tag in _NZ_FAMILY_LAYOUT_TOKENS:
+            packed = _materialize_layout_trees_from_origin(tile_shape_tree, view_ty.element_type, view_ty.layout_tag)
+            shape_meta = packed[0] if packed is not None else view_ty.shape
         metadata = {
             "shape": shape_meta,
             "stride": source_meta["stride"],
@@ -16875,6 +16880,18 @@ def _offset_multiple(offset: mlir_ir.Value) -> int:
     return multiple
 
 
+def _register_pointer_alignment_source(result: mlir_ir.Value, source: mlir_ir.Value) -> None:
+    """Record the input of a pointer translation that preserves base alignment and byte offset."""
+    state = _runtime._current_frontend_state()
+    if state is not None:
+        state.pointer_alignment_sources[result] = source
+
+
+def _lookup_pointer_alignment_source(value: mlir_ir.Value) -> mlir_ir.Value | None:
+    state = _runtime._current_frontend_state()
+    return state.pointer_alignment_sources.get(value) if state is not None else None
+
+
 def _scalar_pointer_alignment(pointer: _Pointer) -> int:
     """Track byte offsets back to the storage base for scalar GM accesses."""
     alignment = pointer.alignment
@@ -16914,7 +16931,12 @@ def _scalar_pointer_alignment(pointer: _Pointer) -> int:
                 constant_byte_offset += mlir_ir.IntegerAttr(base.owner.attributes["value"]).value
             break
         if producer.name != "tla.ptr_add":
-            break
+            # A later offset can restore alignment, so keep accumulating across translations.
+            source = _lookup_pointer_alignment_source(value)
+            if source is None:
+                break
+            value = source
+            continue
         value = _as_value(producer.operands[0])
         offset = _as_value(producer.operands[1])
         pointee = PtrType(value.type).pointee

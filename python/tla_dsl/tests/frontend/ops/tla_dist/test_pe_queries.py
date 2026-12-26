@@ -35,8 +35,9 @@ def test_pe_queries_reject_cube():
         with tla.cube():
             tla_dist.my_pe()
 
-    with pytest.raises(TlaCoreAPIError, match="vector"):
+    with pytest.raises(TlaCoreAPIError, match=r"tla_dist\.my_pe must be nested inside tla\.vector\(\)") as exc:
         kernel.dump_mlir(type_args=())
+    assert "tla.tla_dist" not in str(exc.value)
 
 
 def test_pe_queries_reject_simd():

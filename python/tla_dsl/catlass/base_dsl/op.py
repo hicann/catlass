@@ -57,6 +57,8 @@ class _FrontendEmitState:
     tensor_type_by_value: dict[Any, Any] = field(default_factory=dict)
     #: ``mlir.Value`` -> resolved tensor metadata fields (shape/stride/coord/origin_shape/...).
     tensor_metadata_by_value: dict[Any, dict[str, Any]] = field(default_factory=dict)
+    #: Pointer result -> input that preserves the same base alignment and relative byte offset.
+    pointer_alignment_sources: dict[mlir_ir.Value, mlir_ir.Value] = field(default_factory=dict)
     #: ``mlir.Value`` of every L0 tile written by ``tla.copy(..., scale=...)``.
     #: MX-ness is not visible in a tile's type -- an MX fp8 L0 tile looks exactly
     #: like a plain one -- so it is only knowable from how the tile was written.

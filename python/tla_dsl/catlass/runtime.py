@@ -77,10 +77,14 @@ def _eager_capture() -> Iterator[Any]:
                     yield state
 
 
-def _require_enclosing_region(op_name: str, kind: str) -> None:
-    """Require an enclosing ``tla.<kind>()`` region (cube / vector / vec.func)."""
+def _require_enclosing_region(op_name: str, kind: str, *, qualified: bool = False) -> None:
+    """Require an enclosing ``tla.<kind>()`` region (cube / vector / vec.func).
+
+    Set ``qualified=True`` when ``op_name`` already includes its namespace.
+    """
     if not _has_enclosing_region(kind):
-        raise TlaCoreAPIError(f"tla.{op_name} must be nested inside tla.{kind}()")
+        qualified_name = op_name if qualified else f"tla.{op_name}"
+        raise TlaCoreAPIError(f"{qualified_name} must be nested inside tla.{kind}()")
 
 
 def _require_kernel_simd_region(op_name: str) -> None:

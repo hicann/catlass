@@ -6,7 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 
-"""Run MTE tile transfers and atomic modes with torchrun on two or more NPUs."""
+"""Run peer tensor reads, MTE tile transfers and atomic modes with torchrun on two or more NPUs."""
 
 from dataclasses import dataclass
 from itertools import product
@@ -36,6 +36,7 @@ class CopyCase:
     compact: bool = False
     prefetch_core: str = ""
     mixed: bool = True
+    peer_view: bool = False
 
 
 @tla.kernel
@@ -57,7 +58,7 @@ def copy_kernel(dst: tla.Tensor, src: tla.Tensor, pe: tla.Int32, case: tla.Const
     # retaining each buffer's distinct physical row stride in the tile descriptor.
     tile_shape = tla.make_shape(case.rows, case.columns)
     src = tla.tile_view(src, tile_shape, tla.make_coord(0, 0))
-    dst = tla.tile_view(dst, tile_shape, tla.make_coord(0, 0))
+    dst = tla.tile_view(dst, tile_shape, tla.make_coord(0, 1 if case.peer_view else 0))
     dtype = tla.BFloat16 if case.bf16 else tla.Float32
     per_block = 16 if case.bf16 else 8
     padded_columns = case.columns if case.compact else ((case.columns + per_block - 1) // per_block) * per_block
@@ -97,7 +98,10 @@ def copy_kernel(dst: tla.Tensor, src: tla.Tensor, pe: tla.Int32, case: tla.Const
                     else:
                         tla_dist.put_nbi(dst, src, pe, params)
                 elif tla.const_expr(case.route == "gm_to_ub"):
-                    tla_dist.get_nbi(scratch, src, pe, params)
+                    if tla.const_expr(case.peer_view):
+                        tla.copy(scratch, tla_dist.get_peer_tensor(src, pe))
+                    else:
+                        tla_dist.get_nbi(scratch, src, pe, params)
                     tla.set_flag(submit)
                     tla.wait_flag(submit)
                     tla.copy(dst, scratch)
@@ -117,7 +121,10 @@ def copy_kernel(dst: tla.Tensor, src: tla.Tensor, pe: tla.Int32, case: tla.Const
                         tla.copy(scratch, src)
                     tla.set_flag(submit)
                     tla.wait_flag(submit)
-                    tla_dist.put_nbi(dst, scratch, pe, params)
+                    if tla.const_expr(case.peer_view):
+                        tla.copy(tla_dist.get_peer_tensor(dst, pe), scratch)
+                    else:
+                        tla_dist.put_nbi(dst, scratch, pe, params)
                 # Wait for the final store before reusing this UB slot.
                 tla.set_flag(complete)
                 tla.wait_flag(complete)
@@ -130,6 +137,42 @@ def copy_kernel(dst: tla.Tensor, src: tla.Tensor, pe: tla.Int32, case: tla.Const
                     tla_dist.put_nbi(dst, src, pe, reset_params)
                 tla.set_flag(complete)
                 tla.wait_flag(complete)
+
+
+@tla.kernel
+def simt_read(dst: tla.Tensor, src: tla.Tensor, pe: tla.Int32, slice_first: tla.Constexpr):
+    with tla.vector():
+        if tla.arch.sub_block_idx() == 0:
+            shape = tla.make_shape(1, 1)
+            coord = tla.make_coord(1, 3)
+            if tla.const_expr(slice_first):
+                word = tla_dist.get_peer_tensor(tla.tile_view(src, shape, coord), pe)
+            else:
+                word = tla.tile_view(tla_dist.get_peer_tensor(src, pe), shape, coord)
+            with tla.vec.func(mode="simt", thread_block_dim=1):
+                dst[0, 0] = word[0, 0]
+
+
+@tla.kernel
+def read_peer_pointers(dst: tla.Tensor, src: tla.Tensor, pe: tla.Int32, row: tla.Int32):
+    with tla.vector():
+        if tla.arch.sub_block_idx() == 0:
+            shape = tla.make_shape(1, 1)
+            layout = tla.make_layout(shape, tla.make_stride(1, 1), layoutTag=tla.arch.RowMajor)
+            tile = tla.tile_view(src, shape, tla.make_coord(row, 3))
+            peer = tla_dist.get_peer_tensor(tile, pe)
+            base = tla.make_tensor(peer.ptr, layout)
+            start = tla.make_tensor(peer.ptr_with_coord, layout)
+            dst[0, 0] = base[0, 0]
+            dst[0, 1] = start[0, 0]
+
+
+@tla.kernel
+def read_buffer(dst: tla.Tensor, a: tla.Tensor, b: tla.Tensor, phase: tla.Int32, pe: tla.Int32):
+    with tla.vector():
+        if tla.arch.sub_block_idx() == 0:
+            peer = tla_dist.get_peer_tensor(a, pe) if phase == 0 else tla_dist.get_peer_tensor(b, pe)
+            dst[0, 0] = peer[0, 0]
 
 
 def _tensor(tensor, dynamic):
@@ -176,7 +219,8 @@ def _run_copy(runtime, allocate, geometry, case):
         source.fill_(SENTINEL)
         source[:, :columns].copy_(_source(runtime, runtime.rank, rows, columns, case.bf16))
         destination.fill_(SENTINEL)
-        destination[:, :columns].fill_(INITIAL)
+        start = columns if case.peer_view else 0
+        destination[:, start : start + columns].fill_(INITIAL)
         args = (
             _tensor(destination, dynamic),
             _tensor(source, dynamic),
@@ -195,7 +239,7 @@ def _run_copy(runtime, allocate, geometry, case):
     source_rank = (runtime.rank + (1 if is_get else -1)) % runtime.world_size
     expected = runtime.torch.full((rows, dst_stride), SENTINEL, dtype=dtype)
     values = _source(runtime, source_rank, rows, columns, case.bf16)
-    expected[:, :columns] = INITIAL + 2 * values if case.atomic and not case.reset_atomic else values
+    expected[:, start : start + columns] = INITIAL + 2 * values if case.atomic and not case.reset_atomic else values
     if case.bf16:
         destination = destination.view(runtime.torch.int16)
         expected = expected.view(runtime.torch.int16)
@@ -207,6 +251,43 @@ def _run_copy(runtime, allocate, geometry, case):
         source = source.view(runtime.torch.int16)
         expected_source = expected_source.view(runtime.torch.int16)
     runtime.assert_equal(source, expected_source)
+
+
+def _run_peer_reads(runtime, allocate):
+    torch = runtime.torch
+    shape = (8, 40)
+    a = allocate(shape, torch.int32)
+    b = allocate(shape, torch.int32)
+    out = allocate((1, 1), torch.int32)
+    words = allocate((1, 2), torch.int32)
+    pointers = _tensor(words, False)
+    values = torch.arange(320, dtype=torch.int32).reshape(shape)
+    a.copy_(values + runtime.rank * 1000)
+    b.copy_(values + runtime.rank * 1000 + 5000)
+    dst = _tensor(out, False)
+    neighbor = (runtime.rank + 1) % runtime.world_size
+    for dynamic in (False, True):
+        x, y = _tensor(a, dynamic), _tensor(b, dynamic)
+        for slice_first in (False, True):
+            artifact = runtime.compile(simt_read, dst, x, tla.Int32(neighbor), slice_first)
+            for pe in (runtime.rank, neighbor):
+                out.fill_(-1)
+                runtime.launch(artifact, dst, x, tla.Int32(pe))
+                # The rank and tile offset must both be reflected in the loaded word.
+                runtime.assert_equal(out, values[1:2, 3:4] + pe * 1000)
+
+        artifact = runtime.compile(read_peer_pointers, pointers, x, tla.Int32(neighbor), tla.Int32(1))
+        for row in (1, 7):
+            words.fill_(-1)
+            runtime.launch(artifact, pointers, x, tla.Int32(neighbor), tla.Int32(row))
+            expected = torch.stack((values[0, 0], values[row, 3])).reshape(1, 2)
+            runtime.assert_equal(words, expected + neighbor * 1000)
+
+        artifact = runtime.compile(read_buffer, dst, x, y, tla.Int32(0), tla.Int32(neighbor))
+        for phase in (0, 1):
+            out.fill_(-1)
+            runtime.launch(artifact, dst, x, y, tla.Int32(phase), tla.Int32(neighbor))
+            runtime.assert_equal(out, values[:1, :1] + neighbor * 1000 + phase * 5000)
 
 
 def _run_remote_store(runtime, allocate):
@@ -240,6 +321,9 @@ def iter_cases():
         yield RunCase(f"aiv/{mode}", (5, 16, 24, 32, False), CopyCase(5, 16, mode=mode, mixed=False))
         route = "gm_to_ub" if mode == "get" else "ub_to_gm"
         yield RunCase(f"aiv/direct/{mode}", (5, 13, 24, 32, False), CopyCase(5, 13, route, mode, mixed=False))
+        yield RunCase(
+            f"aiv/peer-view/{mode}", (5, 16, 24, 32, True), CopyCase(5, 16, route, mode, mixed=False, peer_view=True)
+        )
     yield RunCase(
         "aiv/compact-put", (5, 13, 13, 32, False), CopyCase(5, 13, "ub_to_gm", "put", compact=True, mixed=False)
     )
@@ -291,12 +375,15 @@ def iter_cases():
             geometry,
             CopyCase(*geometry[:2], "gm_to_ub", "get", prefetch_core=core),
         )
+    yield RunCase("peer-view/reads")
     yield RunCase("remote-store")
 
 
 def _run(runtime, allocate, test):
     if test.name == "remote-store":
         _run_remote_store(runtime, allocate)
+    elif test.name == "peer-view/reads":
+        _run_peer_reads(runtime, allocate)
     else:
         _run_copy(runtime, allocate, test.geometry, test.case)
 

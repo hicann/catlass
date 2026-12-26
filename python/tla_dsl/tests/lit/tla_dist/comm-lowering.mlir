@@ -63,6 +63,7 @@ module {
 // ACLSHMEM ABI and AIV core type.
 // CHECK-DAG: func.func private @shmem_remote_get_gm_row_major_to_gm_row_major_float({{.*}}) attributes {{.*}}hivm.func_core_type = #hivm.func_core_type<AIV>
 // CHECK-DAG: func.func private @tla_dist_auto_barrier_all() attributes {{.*}}hivm.func_core_type = #hivm.func_core_type<AIV>
+// CHECK-DAG: func.func private @shmem_ptr_addr(i64, i32) -> i64 attributes {{.*}}hivm.func_core_type = #hivm.func_core_type<AIV>
 
 // CHECK-LABEL: func.func @comm_lowering(
 // CHECK: call @shmem_remote_get_gm_row_major_to_gm_row_major_float({{[^)]*}}%arg2, {{[^)]*}})

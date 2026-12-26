@@ -1,6 +1,24 @@
 import sys
 
-from catlass import frontend_diagnostics
+import pytest
+
+from catlass import frontend_diagnostics, runtime, tla
+
+
+def test_region_error_qualifies_vec_func() -> None:
+    @tla.kernel
+    def kernel():
+        with tla.vec.func(mode="simd"):
+            pass
+
+    with pytest.raises(runtime.TlaCoreAPIError, match=r"tla\.vec\.func must be nested inside tla\.vector\(\)"):
+        kernel.dump_mlir(type_args=())
+
+
+def test_region_error_preserves_qualified_operation_name() -> None:
+    with runtime._frontend_emission(), pytest.raises(runtime.TlaCoreAPIError) as exc:
+        runtime._require_enclosing_region("other_ext.read", "vector", qualified=True)
+    assert str(exc.value) == "other_ext.read must be nested inside tla.vector()"
 
 
 def test_install_excepthook_wraps_the_current_host_hook(monkeypatch) -> None:

@@ -18,6 +18,8 @@ from catlass.tla_dist import _comm
 
 
 def test_public_communication_exports():
+    assert "get_peer_tensor" in tla_dist.__all__
+    assert tla_dist.get_peer_tensor is tla_dist.mem.get_peer_tensor
     for module_name in ("direct", "rma"):
         assert module_name in tla_dist.__all__
         module = getattr(tla_dist, module_name)
@@ -34,7 +36,7 @@ def test_public_communication_exports():
     ):
         assert name in tla_dist.params.__all__
         assert not hasattr(tla_dist, name)
-    for name in ("Char", "arch", "kernel", "copy", "compile", "shmem_ptr", "from_dlpack"):
+    for name in ("Char", "arch", "kernel", "copy", "compile", "shmem_ptr", "_shmem_ptr", "from_dlpack"):
         assert name not in tla_dist.__all__
         assert not hasattr(tla_dist, name)
     for name in ("get", "put", "signal_op", "sync", "sync_all", "barrier", "barrier_all", "submit_state"):
