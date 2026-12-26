@@ -1,0 +1,25 @@
+// RUN: split-file %s %t
+// RUN: %python %t/emit.py row | %tla_compile - -o - | %filecheck %s --check-prefix=ROW
+// RUN: %python %t/emit.py packed | %tla_compile - -o - | %filecheck %s --check-prefix=PACKED
+
+// ROW: call @copy_ub_RowMajor_to_l1_zN_uint32_t
+// PACKED: call @copy_ub_zN_to_l1_zN_uint32_t
+
+//--- emit.py
+import sys
+
+from catlass import tla
+
+
+@tla.kernel
+def complex_transfer(packed: tla.Constexpr) -> None:
+    dtype = tla.ComplexFloat16
+    nz = tla.make_layout_with_tag((16, 16), dtype, tla.arch.zN)
+    nd = tla.make_layout(tla.make_shape(16, 16), tla.make_stride(16, 1))
+    src = tla.make_tensor(tla.allocate(256, dtype, tla.AddressSpace.ub, 32), nz if packed else nd)
+    dst = tla.make_tensor(tla.allocate(256, dtype, tla.AddressSpace.l1, 512), nz)
+    with tla.vector():
+        tla.copy(dst, src)
+
+
+print(complex_transfer.dump_mlir(type_args=(sys.argv[1] == "packed",)))

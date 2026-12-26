@@ -328,9 +328,9 @@ static unsigned addressSpaceRank(::AddressSpace space)
     llvm_unreachable("unknown TLA address space");
 }
 
-// Takes the source tile rather than the op: tla.copy and tla.copy_mx pick their
-// pipe the same way, from where the data is coming from.
-static FailureOr<::Pipe> inferCopyPipe(Value src)
+// Copy routes usually select a pipe from the source address space. UB copies
+// within UB use the vector pipe, while transfers out of UB use MTE3.
+static FailureOr<::Pipe> inferCopyPipe(Value src, Value dst = {})
 {
     auto sourceType = dyn_cast<::tla::TlaTensorType>(src.getType());
     if (!sourceType)
@@ -341,6 +341,8 @@ static FailureOr<::Pipe> inferCopyPipe(Value src)
         case AddressSpace::l1:
             return Pipe::mte1;
         case AddressSpace::ub:
+            if (dst && cast<::tla::TlaTensorType>(dst.getType()).getPtr().getAddrspace() == AddressSpace::ub)
+                return Pipe::vector;
             return Pipe::mte3;
         case AddressSpace::l0c:
             return Pipe::fix;
@@ -500,7 +502,7 @@ static LogicalResult collectInstructionPlans(
         if (failed(result))
             return;
         if (auto copy = dyn_cast<::tla::CopyOp>(operation)) {
-            FailureOr<::Pipe> pipe = inferCopyPipe(copy.getSrc());
+            FailureOr<::Pipe> pipe = inferCopyPipe(copy.getSrc(), copy.getDst());
             if (failed(pipe)) {
                 copy.emitError("cannot infer automatic mutex pipe for tla.copy");
                 result = failure();

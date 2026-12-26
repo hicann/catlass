@@ -3064,6 +3064,7 @@ def _require_resolved_metadata_leaves(tensor: mlir_ir.Value, tree: Any, field: s
 # Layout constants aligned with ``catlass/catlass.hpp`` and ``tla/layout.hpp``.
 _CATLASS_BYTE_PER_C0 = 32
 _CATLASS_C0_NUM_PER_FRACTAL = 16
+_CATLASS_MAX_DATA_COPY_BLOCK_COUNT = 4095
 _MX_SCALE_GM_LAYOUT_TOKENS = frozenset({"RowMajorMxScaleA", "ColMajorMxScaleA", "RowMajorMxScaleB", "ColMajorMxScaleB"})
 _LINEAR_LAYOUT_TOKENS = frozenset({"RowMajor", "ColumnMajor", "VectorLayout"})
 _SMALL_C0_LAYOUT_TOKENS = frozenset({"zNSmallC0", "nZSmallC0"})
@@ -7461,7 +7462,7 @@ _COPY_PAD_GM_UB_SAFE_DTYPES_DOC = (
 )
 _COPY_PAD_GM_L1_SAFE_DTYPES_DOC = (*_COPY_PAD_SAFE_DTYPES_DOC, "hif8")
 _SUPPORTED_COPY_PAD_ROUTES = {
-    ("gm", "RowMajor", "ub", "RowMajor"): _COPY_PAD_GM_UB_SAFE_DTYPES_DOC,
+    ("gm", "RowMajor", "ub", "RowMajor"): (*_COPY_PAD_GM_UB_SAFE_DTYPES_DOC, *_COMPLEX_COMPONENT_TYPES),
     ("gm", "VectorLayout", "ub", "VectorLayout"): _COPY_PAD_GM_UB_SAFE_DTYPES_DOC,
     ("gm", "VectorLayout", "l1", "VectorLayout"): _COPY_PAD_GM_L1_SAFE_DTYPES_DOC,
 }
@@ -7781,7 +7782,52 @@ def _tensor_fill_impl(
     _tla_ops_gen.fill(dest, value_val, coord_val, shape_val, loc=loc)
 
 
-def _ubub_static_geometry(src_desc, dst_desc, src_dtype):
+def _static_tensor_ptr_add_offset_elements(tensor_value, element_bits):
+    """Return a constant pointer offset before a tensor view, in elements.
+
+    Tensor coordinates are carried by the descriptor. This helper accounts for
+    an additional ``ptr_add`` on the backing pointer so the two offsets can be
+    combined when checking a block-move origin. ``ptr_add`` counts elements of
+    the pointer's current pointee type, which can differ from the tensor's
+    logical type after a ``recast_ptr``. Accumulate physical bits first, then
+    convert them to the tensor element count.
+    """
+    offset_bits = 0
+    value = tensor_value
+    while not isinstance(value.owner, mlir_ir.Block):
+        producer = value.owner
+        if producer.name in (
+            "tla.complex_component_view",
+            "tla.make_tensor",
+            "tla.make_tensor_like",
+            "tla.tile_view",
+            "tla.tensor_desc",
+        ):
+            value = _as_value(producer.operands[0])
+            continue
+        if producer.name == "tla.recast_ptr":
+            value = _as_value(producer.operands[0])
+            continue
+        if producer.name == "tla.ptr_add":
+            constant = _const_int_value(producer.operands[1])
+            if constant is None:
+                return None
+            ptr_type = PtrType.try_cast(producer.operands[0].type)
+            if ptr_type is None:
+                return None
+            pointee_bits = dtype_size_bits(_dtype_to_str(ptr_type.pointee))
+            if pointee_bits <= 0:
+                return None
+            offset_bits += constant * pointee_bits
+            value = _as_value(producer.operands[0])
+            continue
+        break
+    if offset_bits % element_bits:
+        return None
+    return offset_bits // element_bits
+
+
+def _ubub_static_geometry(src_desc, dst_desc, src_dtype, src_value=None, dst_value=None):
     """Static block geometry of a UB->UB copy, or ``None`` when it is not
     statically known (dynamic or non-2D shapes, or a src/dst shape mismatch).
 
@@ -7790,6 +7836,9 @@ def _ubub_static_geometry(src_desc, dst_desc, src_dtype):
     bytes first would hide exactly the misalignment this geometry exists to
     catch.
     """
+    bits = dtype_size_bits(src_dtype)
+    if bits <= 0:
+        return None
     try:
         # The extent is the origin shape: it is the tile's valid region, while
         # ``shape`` is the packing it is addressed through, which a tail tile
@@ -7804,14 +7853,17 @@ def _ubub_static_geometry(src_desc, dst_desc, src_dtype):
         if (rows, cols) != (int(d_shape[-2]), int(d_shape[-1])):
             return None
         # The coordinate is the tile's origin inside its parent, in elements.
-        s_base = int(s_coord[-2]) * s_pitch + int(s_coord[-1])
-        d_base = int(d_coord[-2]) * d_pitch + int(d_coord[-1])
+        src_ptr_offset = _static_tensor_ptr_add_offset_elements(src_value, bits) if src_value is not None else 0
+        dst_ptr_offset = _static_tensor_ptr_add_offset_elements(dst_value, bits) if dst_value is not None else 0
+        if src_ptr_offset is None or dst_ptr_offset is None:
+            return None
+        s_base = src_ptr_offset + int(s_coord[-2]) * s_pitch + int(s_coord[-1])
+        d_base = dst_ptr_offset + int(d_coord[-2]) * d_pitch + int(d_coord[-1])
     except (TypeError, ValueError, IndexError, KeyError):
         return None
     # The move's block is ``BYTE_PER_BLK`` (32) bytes of elements. A width it
     # cannot split into whole blocks has no copyable geometry at all, so this
     # fails closed instead of reporting zero-byte lengths that pass every check.
-    bits = dtype_size_bits(src_dtype)
     block_bits = 256
     if bits <= 0 or block_bits % bits != 0:
         _op_error(
@@ -8238,20 +8290,52 @@ def _complex_register_type(op_name: str, desc: TlaTensorTypeDescriptor) -> TlaVe
 def _complex_component_view(
     value: mlir_ir.Value, desc: TlaTensorTypeDescriptor, loc: mlir_ir.Location | None, *, packed: bool = False
 ) -> _Tensor:
-    coord = desc.coord[0]
-    factor = 1 if packed else 2
-    dtype = (
-        f"u{8 * dtype_size_bytes(desc.element_type)}" if packed else _COMPLEX_COMPONENT_TYPES[desc.element_type].dtype
-    )
-    component_desc = desc.with_updates(
-        shape=(factor * desc.shape[0],),
-        origin_shape=(factor * desc.origin_shape[0],),
-        coord=(None if coord is None else factor * coord,),
-        element_type=dtype,
-    )
+    if packed:
+        component_desc = desc.with_updates(element_type=f"u{8 * dtype_size_bytes(desc.element_type)}")
+    else:
+        coord = desc.coord[0]
+        component_desc = desc.with_updates(
+            shape=(2 * desc.shape[0],),
+            origin_shape=(2 * desc.origin_shape[0],),
+            coord=(None if coord is None else 2 * coord,),
+            element_type=_COMPLEX_COMPONENT_TYPES[desc.element_type].dtype,
+        )
     result = _tla_ops_gen.complex_component_view(component_desc.to_mlir_type(value.type.context), value, loc=loc)
     _register_tla_tensor_type(result, component_desc)
     return _Tensor(result)
+
+
+def _validate_complex_gm_to_l1_extent(src: TlaTensorTypeDescriptor, dst: TlaTensorTypeDescriptor) -> None:
+    rank = 1 if dst.layout_tag == "VectorLayout" else 2
+    src_extents = _flatten_tla_tuple(src.origin_shape)
+    dst_extents = _flatten_tla_tuple(dst.origin_shape)
+    if len(src_extents) != rank or len(dst_extents) != rank:
+        _op_error("copy", f"complex GM to L1 copy requires rank-{rank} logical extents")
+    if any(
+        source is not None and dest is not None and dest < source
+        for source, dest in zip(src_extents, dst_extents, strict=True)
+    ):
+        _op_error("copy", "complex GM to L1 destination logical extents must cover the source")
+
+    if rank == 2:
+        if not _is_nz_family_2x2_tree(dst.shape) or not _is_nz_family_2x2_tree(dst.stride):
+            _op_error("copy", "complex GM to L1 NZ destination requires a nested fractal layout")
+        c0, _ = _c0_geometry(dtype_size_bits(src.element_type))
+        strided_axis = 0 if dst.layout_tag == "zN" else 1
+        packed_axis = 1 - strided_axis
+        inner_stride = dst.stride[strided_axis][0]
+        outer_stride = dst.stride[packed_axis][1]
+        if inner_stride is not None and inner_stride != c0:
+            _op_error("copy", "complex GM to L1 NZ destination requires a C0 inner stride")
+        if outer_stride is not None and (
+            outer_stride % c0
+            or outer_stride // c0 > 65535
+            or (src_extents[strided_axis] is not None and outer_stride // c0 < src_extents[strided_axis])
+        ):
+            _op_error("copy", "complex GM to L1 NZ destination pitch must cover the source in C0 blocks")
+        packed_start = dst.coord[packed_axis]
+        if packed_start is not None and packed_start % c0:
+            _op_error("copy", "complex GM to L1 NZ destination must start at a C0-aligned packed coordinate")
 
 
 @dsl_user_op
@@ -8282,17 +8366,156 @@ def copy(
 
     # Match the MLIR verifier's region requirement for each copy route.
     _route = (src_desc.addrspace.lower(), dst_desc.addrspace.lower())
+    if _route == ("ub", "l1") and src_desc.element_type == dst_desc.element_type == "complex<f16>":
+        _runtime._require_enclosing_region("copy", "vector")
+        if params is not None or scale is not None:
+            _op_error("copy", "complex UB to L1 copy requires default copy parameters")
+        if src_desc.layout_tag not in ("RowMajor", "zN") or dst_desc.layout_tag != "zN":
+            _op_error("copy", "complex UB to L1 copy requires a RowMajor or zN source and a zN destination")
+        src_extent, dst_extent = src_desc.origin_shape, dst_desc.origin_shape
+        if (
+            len(src_extent) != 2
+            or len(dst_extent) != 2
+            or any(
+                src_dim is not None and dst_dim is not None and src_dim != dst_dim
+                for src_dim, dst_dim in zip(src_extent, dst_extent, strict=True)
+            )
+        ):
+            _op_error("copy", "complex UB to L1 copy requires matching rank-2 logical extents")
+        if 0 in src_extent:
+            return
+        for operand_name, operand_value in (("source", src_value), ("destination", dst_value)):
+            effective_alignment = _scalar_pointer_alignment(_emit_tensor_ptr(operand_value))
+            if effective_alignment < _CATLASS_BYTE_PER_C0:
+                _op_error(
+                    "copy",
+                    f"complex UB to L1 copy requires the {operand_name} effective tensor address to be 32-byte aligned",
+                )
+        block_elems = _CATLASS_BYTE_PER_C0 // dtype_size_bytes(src_desc.element_type)
+        if any(desc.coord[1] is not None and desc.coord[1] % block_elems for desc in (src_desc, dst_desc)):
+            _op_error("copy", "complex UB to L1 copy requires block-aligned source and destination columns")
+        # The DMA uses contiguous C0 blocks as rows and expresses the pitch between block columns in C0 units.
+        rows = src_extent[0] if src_extent[0] is not None else dst_extent[0]
+        if rows is not None and rows > _CATLASS_MAX_DATA_COPY_BLOCK_COUNT:
+            _op_error("copy", "complex UB to L1 copy row count must be at most 4095")
+        for operand, desc in (("source", src_desc), ("destination", dst_desc)):
+            if desc.layout_tag != "zN":
+                continue
+            row_step, _ = desc.stride[0]
+            _, column_pitch = desc.stride[1]
+            if row_step is not None and row_step != block_elems:
+                _op_error("copy", f"complex UB to L1 copy requires the zN {operand} row stride to be one C0 block")
+            if column_pitch is not None:
+                if column_pitch <= 0 or column_pitch % block_elems:
+                    _op_error("copy", f"complex UB to L1 copy requires a block-aligned zN {operand} column pitch")
+                if rows is not None and column_pitch < ((desc.coord[0] or 0) + rows) * block_elems:
+                    _op_error("copy", f"complex UB to L1 copy requires the zN {operand} column pitch to cover its rows")
+        valid_width = src_extent[1]
+        block_width = _copy_pad_align_up(valid_width, block_elems) if valid_width is not None else None
+        if src_desc.layout_tag == "RowMajor":
+            if block_width is not None and block_width // block_elems > _CATLASS_MAX_DATA_COPY_BLOCK_COUNT:
+                _op_error("copy", "complex UB to L1 copy block count must be at most 4095")
+            row_stride, column_stride = src_desc.stride
+            if column_stride != 1 or (
+                row_stride is not None and (row_stride < block_elems or row_stride % block_elems)
+            ):
+                _op_error("copy", "complex UB to L1 copy requires contiguous rows starting on 32-byte boundaries")
+            physical_width = src_desc.shape[1]
+            if block_width is not None:
+                if row_stride is not None:
+                    has_storage = row_stride >= block_width
+                else:
+                    has_storage = physical_width is not None and physical_width >= block_width
+                if not has_storage:
+                    _op_error("copy", "complex UB to L1 copy requires source storage for complete 32-byte blocks")
+        elif src_desc.layout_tag == "zN":
+            source_blocks = src_desc.shape[1][1]
+            if source_blocks is not None and source_blocks > _CATLASS_MAX_DATA_COPY_BLOCK_COUNT:
+                _op_error("copy", "complex UB to L1 copy block count must be at most 4095")
+            if block_width is not None and source_blocks is not None and source_blocks != block_width // block_elems:
+                _op_error("copy", "complex UB to L1 copy requires a zN source with exactly the logical C0 blocks")
+    complex_gm_to_l1_strided = False
+    if _route == ("gm", "l1") and src_desc.element_type in _COMPLEX_COMPONENT_TYPES:
+        if src_desc.element_type != dst_desc.element_type:
+            _op_error("copy", "complex copy requires matching complex dtypes")
+        layouts = (src_desc.layout_tag, dst_desc.layout_tag)
+        complex_gm_to_l1_strided = layouts == ("RowMajor", "RowMajor")
+        vector_layout = layouts == ("VectorLayout", "VectorLayout")
+        if not (vector_layout or complex_gm_to_l1_strided) and not (
+            src_desc.element_type == "complex<f16>" and layouts in {("RowMajor", "zN"), ("ColumnMajor", "nZ")}
+        ):
+            _op_error("copy", f"unsupported complex GM to L1 copy layout {layouts[0]} -> {layouts[1]}")
+        if scale is not None or (params is not None and not (vector_layout and isinstance(params, CopyPadParams))):
+            _op_error("copy", "complex GM to L1 copy accepts only CopyPadParams on VectorLayout")
+        if params is None and not complex_gm_to_l1_strided:
+            _validate_complex_gm_to_l1_extent(src_desc, dst_desc)
+        # Copies and pad widths count complete complex elements. Reuse the
+        # unsigned DMA routes without changing the layout or either coordinate.
+    if _route == ("ub", "ub") and src_desc.element_type in _COMPLEX_COMPONENT_TYPES:
+        if src_desc.element_type != dst_desc.element_type:
+            _op_error("copy", "complex copy requires matching complex dtypes")
+        if src_desc.layout_tag != "RowMajor" or dst_desc.layout_tag != "RowMajor":
+            _op_error("copy", "complex UB to UB copy requires two RowMajor tiles")
+        if params is not None or scale is not None:
+            _op_error("copy", "complex UB to UB copy takes its geometry from the layouts")
+        src_shape, dst_shape = src_desc.origin_shape, dst_desc.origin_shape
+        if len(src_shape) == 1:
+            src_shape = (1, *src_shape)
+        if len(dst_shape) == 1:
+            dst_shape = (1, *dst_shape)
+        if (
+            len(src_shape) != 2
+            or len(dst_shape) != 2
+            or any(s is not None and d is not None and s != d for s, d in zip(src_shape, dst_shape, strict=True))
+        ):
+            _op_error("copy", "complex UB to UB copy requires matching rank-1 or rank-2 logical extents")
+        if src_desc.stride[-1] != 1 or dst_desc.stride[-1] != 1:
+            _op_error("copy", "complex UB to UB copy requires unit column strides")
+    if src_desc.element_type in _COMPLEX_COMPONENT_TYPES and _route in {("ub", "l1"), ("gm", "l1"), ("ub", "ub")}:
+        src_value = _as_value(_complex_component_view(src_value, src_desc, loc, packed=True))
+        dst_value = _as_value(_complex_component_view(dst_value, dst_desc, loc, packed=True))
+        src_desc = _tla_tensor_type_for_mlir_value(src_value)
+        dst_desc = _tla_tensor_type_for_mlir_value(dst_value)
     if src_desc.element_type in _COMPLEX_COMPONENT_TYPES or dst_desc.element_type in _COMPLEX_COMPONENT_TYPES:
         if src_desc.element_type != dst_desc.element_type:
             _op_error("copy", "complex copy requires matching complex dtypes")
-        if _route not in {("gm", "ub"), ("ub", "gm")} or params is not None or scale is not None:
-            _op_error("copy", "complex copy supports GM to UB and UB to GM with default copy parameters")
+        padded = isinstance(params, CopyPadParams) and _route == ("gm", "ub")
+        if _route not in {("gm", "ub"), ("ub", "gm")} or (params is not None and not padded) or scale is not None:
+            _op_error("copy", "complex copy supports GM/UB movement and optional GM to UB CopyPadParams")
         _runtime._require_enclosing_region("copy", "vector")
-        extent = _complex_tensor_extent("copy", src_desc)
-        if _complex_tensor_extent("copy", dst_desc) != extent:
+        src_origin, dst_origin = src_desc.origin_shape, dst_desc.origin_shape
+        rank = len(src_origin)
+        if (
+            rank not in (1, 2)
+            or len(dst_origin) != rank
+            or any(desc.layout_tag != "RowMajor" or desc.stride[-1] != 1 for desc in (src_desc, dst_desc))
+        ):
+            _op_error("copy", "complex copy requires matching rank-1 or rank-2 RowMajor tiles with unit column stride")
+        match_axes = rank - 1 if padded else rank
+        if any(
+            a is not None and b is not None and a != b
+            for a, b in zip(src_origin[:match_axes], dst_origin[:match_axes], strict=True)
+        ):
             _op_error("copy", "complex copy requires matching logical extents")
-        if extent == 0:
+        if rank == 2:
+            ub_desc = dst_desc if _route[1] == "ub" else src_desc
+            ub_rows, ub_cols = ub_desc.origin_shape
+            ub_pitch = ub_desc.stride[0]
+            if ub_rows is not None and ub_rows > 1 and ub_pitch is not None:
+                block = 32 // dtype_size_bytes(ub_desc.element_type)
+                if ub_pitch % block or (ub_cols is not None and ub_pitch < _copy_pad_align_up(ub_cols, block)):
+                    _op_error("copy", "complex UB row stride must cover the valid row and be 32-byte aligned")
+        if not padded and 0 in src_origin:
             return
+        # Keep the existing native ABI for static one-dimensional copies.
+        if padded or rank == 2 or any(None in desc.shape or None in desc.origin_shape for desc in (src_desc, dst_desc)):
+            dst_value = _as_value(_complex_component_view(dst_value, dst_desc, loc, packed=True))
+            src_value = _as_value(_complex_component_view(src_value, src_desc, loc, packed=True))
+            dst_desc = _tla_tensor_type_for_mlir_value(dst_value)
+            src_desc = _tla_tensor_type_for_mlir_value(src_value)
+        else:
+            _complex_tensor_extent("copy", src_desc)
+            _complex_tensor_extent("copy", dst_desc)
     elif _route in _COPY_CUBE_ROUTES:
         _runtime._require_enclosing_region("copy", "cube")
     elif _route in _COPY_VECTOR_ROUTES:
@@ -8554,7 +8777,7 @@ def copy(
             )
         if scale is None:
             copy_route = (_route[0], src_layout, _route[1], dst_layout, src_dtype)
-            if not _validate_supported_copy(*copy_route):
+            if not complex_gm_to_l1_strided and not _validate_supported_copy(*copy_route):
                 _op_error(
                     "copy",
                     f"unsupported copy route {_route[0]},{src_layout} -> {_route[1]},{dst_layout} {src_dtype}",
@@ -8842,7 +9065,7 @@ def copy(
     # rounds a ragged row up to whole blocks, which only copies for the
     # geometries this guard admits.
     if _route == ("ub", "ub") and src_layout == "RowMajor" and dst_layout == "RowMajor":
-        _ubub_require_metaop_representable(_ubub_static_geometry(src_desc, dst_desc, src_dtype))
+        _ubub_require_metaop_representable(_ubub_static_geometry(src_desc, dst_desc, src_dtype, src_value, dst_value))
 
     # Transposing UB->UB is the meta-op's VNCHWCONV, which transposes whole
     # 16-row-by-C0-column blocks; this guard admits only the tiles that are a

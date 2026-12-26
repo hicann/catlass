@@ -564,6 +564,9 @@ class CopyPadParams(CopyParams):
       ``hif8``/``f8e4m3fn``/``f8e5m2``/``f4e2m1x2``/``f4e1m2x2``/``i4x2``.
       Scalar ``f4e2m1``/``f4e1m2`` Pad is closed.
     - GM→L1 adds ``hif8`` only (fp8/fp4 Pad stay closed on GM→L1).
+    - GM→UB RowMajor also accepts ``ComplexFloat16`` and ``ComplexFloat32``.
+      Use an integer bit pattern for ``ComplexFloat16`` and zero fill for
+      ``ComplexFloat32``.
 
     Parameters:
     - ``left_padding`` / ``right_padding``: independent left/right element

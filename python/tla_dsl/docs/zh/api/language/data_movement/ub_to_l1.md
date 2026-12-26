@@ -32,17 +32,27 @@ Vector 侧算完后，把 UB tile 送进 L1，给 Cube 用。常见是行主序 
 
 ## 约束
 
+- 两端同为 `ComplexFloat16` 时，支持 `RowMajor` 到 `zN` 和 `zN` 到 `zN`。搬运保留各复数元素实部和虚部的位型。两端的二维逻辑范围须一致，起始列按 32 字节块对齐。`RowMajor` 源的列步长须为 1，行步长须按 32 字节对齐。搬运以完整的 32 字节块为单位，源存储须覆盖向上取整后的宽度，末块会带上逻辑宽度之外的源字节。`zN` 源的 C0 块数须与该逻辑宽度匹配。`zN` 布局的行步长为一个 C0 块，列间距须为 32 字节的整数倍，并覆盖起始行偏移和搬运行数。
 - packed fp4 按字节搬运：两个 fp4 元素共用一个字节。各 tile 最内层的 `origin_shape`、最内维起始坐标，以及被折半的 stride，均须为偶数，任一为奇数都会错开半个字节。被折半的 stride 包括 `RowMajor` 源的行 stride，也包括目的 `zN` tile 的 C0 列间距。只在运行期才确定、无法证明为偶数的取值一并拒绝。
 
 ## 支持表
 
 | `src_addr` | `src_layout` | `dst_addr` | `dst_layout` | `dtypes` |
 |----------|------------|----------|------------|--------|
-|`ub`|`RowMajor`|`l1`|`zN`|`f32`,`f16`,`bf16`,`i8`,`i1`,`i16`,`i32`,`u8`,`u16`,`u32`,`f8e4m3fn`,`f8e5m2`,`hif8`,`f4e2m1`,`f4e1m2`|
-|`ub`|`zN`|`l1`|`zN`|`f32`,`f16`,`bf16`,`i8`,`i1`,`i16`,`i32`,`u8`,`u16`,`u32`,`f8e4m3fn`,`f8e5m2`,`hif8`,`f4e2m1`,`f4e1m2`|
+|`ub`|`RowMajor`|`l1`|`zN`|`f32`,`f16`,`bf16`,`i8`,`i1`,`i16`,`i32`,`u8`,`u16`,`u32`,`f8e4m3fn`,`f8e5m2`,`hif8`,`f4e2m1`,`f4e1m2`,`ComplexFloat16`|
+|`ub`|`zN`|`l1`|`zN`|`f32`,`f16`,`bf16`,`i8`,`i1`,`i16`,`i32`,`u8`,`u16`,`u32`,`f8e4m3fn`,`f8e5m2`,`hif8`,`f4e2m1`,`f4e1m2`,`ComplexFloat16`|
 |`ub`|`zZMxScale`|`l1`|`zZMxScale`|`f8e8m0`|
 |`ub`|`nNMxScale`|`l1`|`nNMxScale`|`f8e8m0`|
 |`ub`|`zNUnAlign`|`l1`|`zN`|`f32`,`f16`,`bf16`,`i8`,`f8e4m3fn`,`f8e5m2`,`hif8`|
+
+## 经 GM 实现复数非对齐 ND2NZ
+
+在 `tla.arch.C1V2` 混合内核中，`ComplexFloat16` 和 `ComplexFloat32` 可以组合使用 [UB 到 GM](ub_to_gm.md) 和 [GM 到 L1](gm_to_l1.md) 搬运。为每个正在搬运的 tile 传入独立的 GM 工作区 Tensor，起始地址按 32 字节对齐。多个 tile 共用一块分配时，用各自按 32 字节对齐的偏移指针构造工作区，例如从一维子视图获取 `ptr_with_coord`。`Tensor.ptr` 返回的是共有存储的基址。两次搬运均使用 `CachePolicy.DISABLE`。UB 到 GM 写入后，AIV 在 `MTE3` 上调用 `cross_core_set_flag`，AIC 在 `MTE2` 上调用 `cross_core_wait_flag`，再读取工作区。等待 GM 到 L1 搬运完成后再复用工作区。
+
+- **`ComplexFloat16`**。使用 `tla.recast_ptr` 和 `tla.make_tensor` 建立同宽的 `Float32` 视图。UB 源和 GM 工作区均使用 `RowMajor`。UB 每行起始地址按 32 字节对齐，存储须覆盖最后一个块。工作区的行步长须覆盖逻辑宽度。第一次搬运只写入每行的有效字节。随后搬入 L1 的 `zN` 视图，转换逻辑范围内的行，并将末尾列块中超出逻辑宽度的部分填零。逻辑高度之外的物理行不在此次搬运范围内。
+- **`ComplexFloat32`**。第一次搬运前先在 UB 中按目的 `zN` 布局打包。每个 C0 块容纳四个复数元素。默认 `zN` 布局将行数向上取整到 16 的倍数、列数向上取整到 4 的倍数。每个有效元素打包两个 32 位字，所有填充行和列均置零。用一维字节 `VectorLayout` 视图将已打包数据经 GM 搬到 L1。UB 打包缓冲区、GM 工作区和 L1 存储均须覆盖完整的填充布局。
+
+[端到端示例](../../../../../tests/end_to_end/complex_ub_to_l1_workspace.py) 验证了两条路径的非对齐行长和多 C0 块场景。
 
 ## 调用示例
 

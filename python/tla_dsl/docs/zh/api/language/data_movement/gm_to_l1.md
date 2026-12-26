@@ -45,6 +45,11 @@ tla.copy(dst: Tensor, src: Tensor, params: CopyParams | None = None, *, scale: T
 - Ascend 950 上，两个逻辑秩为 3 的视图 `(B, M, N)` 启用批量 GM->L1 布局转换。`f8e4m3fn` 和 `f8e5m2` 支持 RowMajor->zN 和 ColumnMajor->nZ。`f8e8m0` 的四条 GM MX scale 通路见 [MX scale 小节](gm_to_l1_mx.md)。批次数取自 `origin_shape[0]`，源、目的矩阵间距分别取各自 layout 的首维 stride，以元素为单位；内部矩阵 stride 保持二维语义。两端逻辑 extent 必须一致，包括运行时值。批次数或矩阵 extent 为零时不发起 DMA。其他三维 layout/dtype 组合在编译期报错，不回退到二维拷贝。
 - 批量拷贝要求 `params=None`、`scale=None`，批次数为 0～65535，目的批次 stride 为正、按 32 字节对齐且不超过 65535 个 32 字节块。运行时几何参数须满足相同约束。调用方提供足够底层存储，并保证目的矩阵互不重叠；允许交错 NZ 布局。
 - `GM`->`L1` 连续平铺用 rank-1 `VectorLayout`（见本页「支持表」）。左右填充只加在这一维上，dtype 见本页「支持表」的「一维向量左右填充」。矩阵拷贝省略 `params`。
+- 两端同为 `ComplexFloat16` 或同为 `ComplexFloat32` 的窗口支持一维 `VectorLayout`，可以选择是否填充。`ComplexFloat16` 还支持 RowMajor 到 zN 和 ColumnMajor 到 nZ，搬运保留每个复数元素的位型。
+- 复数无填充搬运中，目标窗口在每个逻辑轴上都须覆盖源窗口。NZ 目标在分形打包轴上从 C0 边界开始，分形间距须按 C0 对齐并覆盖源窗口。
+- 复数跨步搬运使用二维 `RowMajor` 窗口，两端的静态 `origin_shape` 一致，且内维步长均为 1。L1 起始地址须按 32 字节对齐。行数为 0～4095。行长和每个非负的行间距均以 32 字节块计，并须能用 16 位无符号整数表示。行数或行长为零时跳过搬运。省略 `params` 和 `scale`。
+- 复数 DLPack 缓冲区可以绑定为连续的一维 `RowMajor` 张量。在内核中，将张量的 `ptr` 和搬运布局传给 `tla.make_tensor`。
+- `ComplexFloat16` 填充时，`padding_value` 传入 32 位无符号位型，实部位于低 16 位。`ComplexFloat32` 支持零填充。静态填充值须为零，运行时填充值按零处理。
 - 填充的侧边计数不得为 bool / `tla.Bool` / i1。静态侧边须满足填充字节 ≤ 32。两端 extent 都是静态时，目的最内维 ≥ 源最内维 + `left_padding` + `right_padding`。
 - 静态 `padding_value` 按源元素 dtype 传入。`i1` 使用 `bool` 或 `tla.Bool`，整数类型使用裸 `int` 或同类型 Numeric，`f16`、`bf16`、`f32` 和 `f64` 使用裸 `float` 或同类型 Numeric。`hif8` 传入整数，取低 8 位作为填充字节。
 - 运行期 `padding_value` 接受整型或 `index` 值，其二进制位按源元素 dtype 解释。`i1` 的填充值必须是静态值。
@@ -60,20 +65,21 @@ tla.copy(dst: Tensor, src: Tensor, params: CopyParams | None = None, *, scale: T
 
 | `src_addr` | `src_layout` | `dst_addr` | `dst_layout` | `dtypes` |
 |----------|------------|----------|------------|--------|
-|`gm`|`RowMajor`|`l1`|`zN`|`f32`,`f16`,`bf16`,`i8`,`i1`,`hif8`,`i16`,`i32`,`u8`,`u16`,`u32`,`f8e4m3fn`,`f8e5m2`,`f4e2m1`,`f4e1m2`|
-|`gm`|`ColumnMajor`|`l1`|`nZ`|`f32`,`f16`,`bf16`,`i8`,`i1`,`hif8`,`i16`,`i32`,`u8`,`u16`,`u32`,`f8e4m3fn`,`f8e5m2`,`f4e2m1`,`f4e1m2`|
+|`gm`|`RowMajor`|`l1`|`RowMajor`|`complex<f16>`,`complex<f32>`|
+|`gm`|`RowMajor`|`l1`|`zN`|`f32`,`f16`,`bf16`,`i8`,`i1`,`hif8`,`i16`,`i32`,`u8`,`u16`,`u32`,`f8e4m3fn`,`f8e5m2`,`f4e2m1`,`f4e1m2`,`complex<f16>`|
+|`gm`|`ColumnMajor`|`l1`|`nZ`|`f32`,`f16`,`bf16`,`i8`,`i1`,`hif8`,`i16`,`i32`,`u8`,`u16`,`u32`,`f8e4m3fn`,`f8e5m2`,`f4e2m1`,`f4e1m2`,`complex<f16>`|
 |`gm`|`RowMajor`|`l1`|`zNSmallC0`|`f32`,`f16`,`bf16`,`i8`,`i1`,`hif8`,`i16`,`i32`,`u8`,`u16`,`u32`,`f8e4m3fn`,`f8e5m2`,`f4e2m1`,`f4e1m2`|
 |`gm`|`ColumnMajor`|`l1`|`nZSmallC0`|`f32`,`f16`,`bf16`,`i8`,`i1`,`hif8`,`i16`,`i32`,`u8`,`u16`,`u32`,`f8e4m3fn`,`f8e5m2`,`f4e2m1`,`f4e1m2`|
 |`gm`|`zN`|`l1`|`zN`|`f32`,`f16`,`bf16`,`i8`,`i16`,`i32`,`u8`,`u16`,`u32`,`i1`,`hif8`,`f8e4m3fn`,`f8e5m2`,`f4e2m1`,`f4e1m2`|
 |`gm`|`nZ`|`l1`|`nZ`|`f32`,`f16`,`bf16`,`i8`,`i16`,`i32`,`u8`,`u16`,`u32`,`i1`,`hif8`,`f8e4m3fn`,`f8e5m2`,`f4e2m1`,`f4e1m2`|
 |`gm`|`zNUnAlign`|`l1`|`zNUnAlign`|`f16`,`bf16`,`f32`,`i32`,`u32`,`i8`,`u8`,`hif8`,`f8e4m3fn`,`f8e5m2`|
-|`gm`|`VectorLayout`|`l1`|`VectorLayout`|`f32`,`f16`,`bf16`,`i8`,`i1`,`i16`,`i32`,`i64`,`u8`,`u16`,`u32`,`u64`,`f64`,`f8e4m3fn`,`f8e5m2`,`hif8`|
+|`gm`|`VectorLayout`|`l1`|`VectorLayout`|`f32`,`f16`,`bf16`,`i8`,`i1`,`i16`,`i32`,`i64`,`u8`,`u16`,`u32`,`u64`,`f64`,`f8e4m3fn`,`f8e5m2`,`hif8`,`complex<f16>`,`complex<f32>`|
 
 表：一维向量左右填充
 
 | `src_addr` | `src_layout` | `dst_addr` | `dst_layout` | `dtypes` |
 |----------|------------|----------|------------|--------|
-|`gm`|`VectorLayout`|`l1`|`VectorLayout`|`f32`,`f16`,`bf16`,`i32`,`u32`,`i16`,`u16`,`i8`,`u8`,`i1`,`i64`,`u64`,`f64`,`hif8`|
+|`gm`|`VectorLayout`|`l1`|`VectorLayout`|`f32`,`f16`,`bf16`,`i32`,`u32`,`i16`,`u16`,`i8`,`u8`,`i1`,`i64`,`u64`,`f64`,`hif8`,`complex<f16>`,`complex<f32>`|
 
 ## 调用示例
 

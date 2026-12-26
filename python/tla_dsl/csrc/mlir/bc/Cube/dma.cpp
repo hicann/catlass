@@ -167,6 +167,25 @@ CATLASS_DEVICE void copySmallC0ToL0(
     AscendC::LoadDataWithStride<LoadT, config>(l0, l1, params);
 }
 
+template <typename T>
+CATLASS_DEVICE void copyGMToL1Strided(
+    memref_t<__gm__ T, 2>* src, memref_t<__cbuf__ T, 1>* dst, const TensorDesc& srcDesc, const TensorDesc& dstDesc,
+    int64_t gmCachePolicy)
+{
+    const uint32_t rows = srcDesc.originShape0;
+    const uint32_t cols = srcDesc.originShape1;
+    if (rows == 0 || cols == 0)
+        return;
+    constexpr int64_t blockElements = Catlass::BYTE_PER_C0 / sizeof(T);
+    const AscendC::DataCopyParams params{
+        static_cast<uint16_t>(rows), static_cast<uint16_t>(cols / blockElements),
+        static_cast<uint16_t>(rows == 1 ? 0 : (srcDesc.stride0 - cols) / blockElements),
+        static_cast<uint16_t>(rows == 1 ? 0 : (dstDesc.stride0 - cols) / blockElements)};
+    auto source = makeGMTensor<LayoutTag::RowMajor, T>(src, srcDesc, gmCachePolicy);
+    auto dest = makeL1Tensor<LayoutTag::RowMajor, T>(dst, dstDesc);
+    AscendC::DataCopy(dest.data()[dest.layout()(dest.coord())], source.data()[source.layout()(source.coord())], params);
+}
+
 template <class ArchTag, LayoutTag SrcLayout, LayoutTag DstLayout, typename T>
 CATLASS_DEVICE void copyL1ToL0A(
     memref_t<__cbuf__ T, 1>* src, memref_t<__ca__ T, 1>* dst, const TensorDesc& srcDesc, const TensorDesc& dstDesc)
@@ -532,6 +551,8 @@ REGISTER_SMALL_C0_WITH_TRANSPOSE(hifloat8_t)
 REGISTER_SMALL_C0(float4_e2m1x2_t)
 REGISTER_SMALL_C0(float4_e1m2x2_t)
 
+REGISTER_GM_TO_L1(RowMajor, RowMajor, uint32_t)
+REGISTER_GM_TO_L1(RowMajor, RowMajor, uint64_t)
 REGISTER_GM_TO_L1(RowMajor, zN, float)
 REGISTER_GM_TO_L1(RowMajor, zN, half)
 REGISTER_GM_TO_L1(RowMajor, zN, bf16)

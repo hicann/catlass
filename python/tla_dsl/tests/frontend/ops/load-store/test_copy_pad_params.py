@@ -126,6 +126,110 @@ def test_gm2ub_default_has_no_pad_attrs(compiler_tlair: Any) -> None:
     assert "copy_pad_params" not in mlir
 
 
+@pytest.mark.parametrize("dtype,carrier", [(tla.ComplexFloat16, "ui32"), (tla.ComplexFloat32, "ui64")])
+def test_complex_gm2ub_padding_keeps_row_geometry(dtype, carrier) -> None:
+    mlir = gm2ub_with_right_pad.dump_mlir(
+        type_args=(_gm_tensor(dtype, (2, 7)), _ub_tensor(dtype, (2, 8))),
+    )
+    assert mlir.count("tla.complex_component_view") == 2
+    assert f"!tla.ptr<{carrier}, gm" in mlir and f"!tla.ptr<{carrier}, ub" in mlir
+    assert "tla.CopyPadParams" in mlir
+
+
+def test_complex_gm2ub_rejects_nonzero_64_bit_fill() -> None:
+    with pytest.raises(TlaCoreAPIError, match="padding_value must be 0"):
+        gm2ub_with_pad_value.dump_mlir(
+            type_args=(_gm_tensor(tla.ComplexFloat32, (2, 7)), _ub_tensor(tla.ComplexFloat32, (2, 8))),
+        )
+
+
+def test_complex_gm2ub_rejects_misaligned_ub_pitch() -> None:
+    ub = make_fake_tensor(
+        tla.ComplexFloat16,
+        (2, 7),
+        (9, 1),
+        addrspace=tla.AddressSpace.ub,
+        origin_shape=(2, 7),
+        layout_tag=tla.arch.RowMajor,
+    )
+    with pytest.raises(TlaCoreAPIError, match="UB row stride.*32-byte aligned"):
+        gm2ub_no_pad.dump_mlir(type_args=(_gm_tensor(tla.ComplexFloat16, (2, 7)), ub))
+
+
+@tla.kernel
+def complex_copy_at(
+    gm: tla.Tensor,
+    runtime_value: tla.Int32,
+    col: tla.Constexpr,
+    base_step: tla.Constexpr,
+    store: tla.Constexpr,
+    rank: tla.Constexpr,
+) -> None:
+    column = runtime_value if col is None else col
+    if tla.const_expr(rank == 1):
+        layout = tla.make_layout(tla.make_shape(runtime_value), tla.make_stride(1), layoutTag=tla.arch.RowMajor)
+        gm_view = tla.make_tensor(gm.ptr, layout)
+        coord = tla.make_coord(column)
+    else:
+        layout = tla.make_layout(tla.make_shape(2, 8), tla.make_stride(32, 1), layoutTag=tla.arch.RowMajor)
+        gm_view = gm
+        coord = tla.make_coord(1, column)
+    ub = tla.make_tensor(
+        tla.allocate(128, gm.element_type, tla.AddressSpace.ub, 32) + base_step,
+        layout,
+        coord,
+    )
+    with tla.vector():
+        if tla.const_expr(store):
+            tla.copy(gm_view, ub)
+        else:
+            tla.copy(ub, gm_view)
+
+
+@pytest.mark.parametrize("store", [False, True], ids=["gm-to-ub", "ub-to-gm"])
+@pytest.mark.parametrize(
+    "rank,col,base_step,valid",
+    [
+        (2, 1, 0, False),
+        (2, 0, 1, False),
+        (2, 8, 0, True),
+        (2, 7, 1, True),
+        (2, None, 0, True),
+        (1, 1, 0, False),
+        (1, 8, 0, True),
+        (1, None, 0, True),
+    ],
+    ids=[
+        "rank2-misaligned-coord",
+        "rank2-misaligned-base",
+        "rank2-aligned-coord",
+        "rank2-compensating-offset",
+        "rank2-runtime-coord",
+        "rank1-dynamic-extent-misaligned-coord",
+        "rank1-dynamic-extent-aligned-coord",
+        "rank1-dynamic-extent-and-coord",
+    ],
+)
+@pytest.mark.parametrize("dtype", [tla.ComplexFloat16, tla.ComplexFloat32])
+def test_complex_copy_checks_ub_start_alignment(dtype, store, rank, col, base_step, valid) -> None:
+    gm_shape = (128,) if rank == 1 else (2, 8)
+    args = (_gm_tensor(dtype, gm_shape), tla.Int32(8), col, base_step, store, rank)
+    mlir = complex_copy_at.dump_mlir(type_args=args)
+    assert mlir.count("tla.complex_component_view") == 2
+    result = subprocess.run(
+        [str(_require_tla_compile()), "-", "-o", "-"],
+        input=mlir,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if valid:
+        assert result.returncode == 0, result.stderr
+    else:
+        assert result.returncode != 0
+        assert "complex copy requires a 32-byte aligned UB starting address" in result.stderr
+
+
 def test_ub2gm_rejects_copy_pad_params(compiler_tlair: Any) -> None:
     with pytest.raises(TlaCoreAPIError, match="CopyPadParams"):
         ub2gm_with_pad_rejected.dump_mlir(

@@ -36,9 +36,9 @@ mlir::Value castValueToI64(mlir::OpBuilder& builder, mlir::Location loc, mlir::V
 /// Read the byte address of a descriptor's memref or pointer base.
 mlir::Value getTensorBaseAddress(mlir::OpBuilder& builder, mlir::Location loc, mlir::Value base);
 
-/// Keep the resolved base address and express a rank-1 complex descriptor in component units.
+/// Keep the resolved base address in a complex tensor's component or packed view.
 mlir::LogicalResult lowerComplexComponentDescriptor(
-    mlir::OpBuilder& builder, mlir::Operation* op, TensorDescriptor& desc, ::tla::PtrType logicalPtr);
+    mlir::OpBuilder& builder, mlir::Operation* op, TensorDescriptor& desc, ::tla::PtrType viewPtr);
 
 /// Cast a memref value to `memrefType` via `memref.cast`; identity if the type
 /// already matches, failure if `value` is not a memref.

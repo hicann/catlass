@@ -20,11 +20,13 @@ module {
     %l0a_ptr = tla.alloc_ptr{size_bytes = 4096} -> !tla.ptr<f32, l0a, 512>
     %l1_ptr = tla.alloc_ptr{size_bytes = 4096} -> !tla.ptr<f32, l1, 512>
     %ub_ptr = tla.alloc_ptr{size_bytes = 4096} -> !tla.ptr<f32, ub, 256>
+    %ub_dst_ptr = tla.alloc_ptr{size_bytes = 4096} -> !tla.ptr<f32, ub, 256>
     %l1 = "tla.make_tensor_like"(%l1_ptr, %gm) {layoutTag = #tla.layout_tag<zN>} : (!tla.ptr<f32, l1, 512>, !gm) -> !l1
     %l0a = "tla.make_tensor_like"(%l0a_ptr, %l1) {layoutTag = #tla.layout_tag<zN>} : (!tla.ptr<f32, l0a, 512>, !l1) -> !l0a
     %l0b = "tla.make_tensor_like"(%l0b_ptr, %gm) {layoutTag = #tla.layout_tag<nZ>} : (!tla.ptr<f32, l0b, 512>, !gm) -> !l0b
     %l0c = "tla.make_tensor_like"(%l0c_ptr, %gm) {layoutTag = #tla.layout_tag<L0Clayout>} : (!tla.ptr<f32, l0c, 1024>, !gm) -> !l0c
     %ub = "tla.make_tensor_like"(%ub_ptr, %gm) {layoutTag = #tla.layout_tag<RowMajor>} : (!tla.ptr<f32, ub, 256>, !gm) -> !ub
+    %ub_dst = "tla.make_tensor_like"(%ub_dst_ptr, %gm) {layoutTag = #tla.layout_tag<RowMajor>} : (!tla.ptr<f32, ub, 256>, !gm) -> !ub
     %params = "tla.CopyL0C2DstParams"() <{unit_flag = 0 : i64, relu_enable = false, quant_mode = #tla.quant_mode<NO_QUANT>, l0c2ub_mode = #tla.l0c2ub_mode<NO_SPLIT_VEC_0>}> : () -> !tla.copy_l0c2dst_params
     %init = arith.constant true
     %unit = arith.constant 0 : i64
@@ -36,6 +38,7 @@ module {
     }) : () -> ()
     "tla.vector"() ({
       tla.copy %ub, %gm : !ub, !gm
+      tla.copy %ub_dst, %ub : !ub, !ub
       tla.copy %gm, %ub : !gm, !ub
     }) : () -> ()
     tla.return
@@ -52,6 +55,7 @@ module {
 // CHECK-NEXT: %[[L0C:.*]] = tla.mutex "auto_l0c_0_4096" {id = 3 : i64} -> !tla.mutex
 // CHECK-NEXT: %[[UB_CUBE:.*]] = tla.mutex "auto_ub_0_4096" {id = 4 : i64} -> !tla.mutex
 // CHECK-NEXT: %[[UB_VECTOR:.*]] = tla.mutex "auto_ub_0_4096" {id = 0 : i64} -> !tla.mutex
+// CHECK-NEXT: %[[UB_DEST:.*]] = tla.mutex "auto_ub_4096_4096" {id = 1 : i64} -> !tla.mutex
 // MTE2: GM -> L1.
 // CHECK: tla.mutex_lock %[[L1]][<mte2>] : !tla.mutex
 // CHECK-NEXT: tla.copy
@@ -80,6 +84,11 @@ module {
 // CHECK: tla.mutex_lock %[[UB_VECTOR]][<mte2>] : !tla.mutex
 // CHECK-NEXT: tla.copy
 // CHECK-NEXT: tla.mutex_unlock %[[UB_VECTOR]][<mte2>] : !tla.mutex
+// CHECK-NEXT: tla.mutex_lock %[[UB_VECTOR]][<vector>] : !tla.mutex
+// CHECK-NEXT: tla.mutex_lock %[[UB_DEST]][<vector>] : !tla.mutex
+// CHECK-NEXT: tla.copy
+// CHECK-NEXT: tla.mutex_unlock %[[UB_DEST]][<vector>] : !tla.mutex
+// CHECK-NEXT: tla.mutex_unlock %[[UB_VECTOR]][<vector>] : !tla.mutex
 // CHECK-NEXT: tla.mutex_lock %[[UB_VECTOR]][<mte3>] : !tla.mutex
 // CHECK-NEXT: tla.copy
 // CHECK-NEXT: tla.mutex_unlock %[[UB_VECTOR]][<mte3>] : !tla.mutex

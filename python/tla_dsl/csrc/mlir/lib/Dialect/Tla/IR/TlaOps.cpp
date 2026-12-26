@@ -3625,6 +3625,7 @@ static mlir::LogicalResult verifyDataBlockUpdateStride(mlir::Operation* op, mlir
 }
 
 static constexpr int64_t kDataBlockBytes = 32;
+static constexpr int64_t kDataCopyMaxBlockCount = 4095;
 
 static mlir::Value foldIntegerExpression(mlir::Value value, mlir::OpBuilder& scratch, mlir::IRMapping& constants)
 {
@@ -4779,6 +4780,11 @@ mlir::LogicalResult ComplexComponentViewOp::verify()
     if (!component || (!packed && component != dstPtr.getPointee()) || srcPtr.getAddrspace() != dstPtr.getAddrspace() ||
         srcPtr.getAlignment() != dstPtr.getAlignment())
         return emitOpError("requires the component type or unsigned carrier with matching address space and alignment");
+    if (packed) {
+        if (source.getLayout() != result.getLayout() || source.getCoord() != result.getCoord())
+            return emitOpError("requires unchanged layout and coordinate for a packed view");
+        return mlir::success();
+    }
 
     llvm::SmallVector<int64_t, 1> srcOrigin, dstOrigin, srcCoord, dstCoord;
     if (mlir::failed(getTlaIndexTreeLeaves(source.getLayout().getOrigin().getTree(), srcOrigin)) ||
@@ -4950,6 +4956,45 @@ static mlir::LogicalResult verifySmallC0Copy(
     return verifySmallC0Storage(op, op.getDst(), m * k * 512, 512);
 }
 
+static mlir::LogicalResult verifyGmToL1StridedCopy(
+    CopyOp op, TlaTensorType src, TlaTensorType dst, llvm::ArrayRef<int64_t> origin)
+{
+    auto elem = src.getPtr().getPointee();
+    if ((!elem.isUnsignedInteger(32) && !elem.isUnsignedInteger(64)) || elem != dst.getPtr().getPointee() ||
+        op.getParams())
+        return op.emitOpError(
+            "strided GM to L1 copy requires matching unsigned 32- or 64-bit elements and no parameters");
+    llvm::SmallVector<int64_t, 2> dstOrigin, srcStride, dstStride;
+    if (failed(getTlaIndexTreeLeaves(dst.getLayout().getOrigin().getTree(), dstOrigin)) ||
+        failed(getTlaIndexTreeLeaves(src.getLayout().getStride().getTree(), srcStride)) ||
+        failed(getTlaIndexTreeLeaves(dst.getLayout().getStride().getTree(), dstStride)))
+        return op.emitOpError("strided GM to L1 copy requires rank-2 RowMajor views");
+    if (origin.size() != 2 || origin != llvm::ArrayRef<int64_t>(dstOrigin) || srcStride.size() != 2 ||
+        dstStride.size() != 2 || srcStride[1] != 1 || dstStride[1] != 1)
+        return op.emitOpError("strided GM to L1 copy requires matching rank-2 extents and unit inner strides");
+
+    const int64_t blockElements = kDataBlockBytes / elementStorageBytes(elem);
+    auto validBlockField = [blockElements](int64_t elements) {
+        return elements >= 0 && elements % blockElements == 0 && elements / blockElements <= 65535;
+    };
+    auto [rows, cols] = std::make_pair(origin[0], origin[1]);
+    if (rows < 0 || rows > 4095 || !validBlockField(cols))
+        return op.emitOpError(
+            "strided GM to L1 copy needs a static row count in [0, 4095] and row length within the 32-byte block "
+            "field");
+    if (rows > 1 && cols != 0 &&
+        (srcStride[0] < cols || dstStride[0] < cols || !validBlockField(srcStride[0] - cols) ||
+         !validBlockField(dstStride[0] - cols)))
+        return op.emitOpError("strided GM to L1 copy requires static, nonnegative row gaps in 32-byte blocks");
+
+    auto dest = op.getDst();
+    if (auto view = dest.getDefiningOp<ComplexComponentViewOp>())
+        dest = view.getSource();
+    if (auto addr = getTensorBlockResidue(dest); addr && *addr != 0)
+        return op.emitOpError("strided GM to L1 copy requires a 32-byte-aligned destination");
+    return mlir::success();
+}
+
 mlir::LogicalResult CopyOp::verify()
 {
     auto srcTy = mlir::dyn_cast<TlaTensorType>(getSrc().getType());
@@ -4965,9 +5010,55 @@ mlir::LogicalResult CopyOp::verify()
     auto atomicModeAttr = getAtomicModeAttr();
     auto srcElement = srcTy.getPtr().getPointee();
     auto dstElement = dstTy.getPtr().getPointee();
+    const auto getPackedComplexResidue = [](mlir::Value tensor) -> std::optional<int64_t> {
+        auto view = tensor.getDefiningOp<ComplexComponentViewOp>();
+        if (!view || !getComplexComponentType(view.getSource().getType().getPtr().getPointee()))
+            return std::nullopt;
+        if (auto residue = getTensorBlockResidue(view.getSource()))
+            return residue;
+        // Packed layouts do not expose a linear coordinate/stride formula.
+        // Their tensor pointer already carries the effective packed address.
+        auto backing = resolveTensorBacking(view.getSource());
+        if (mlir::failed(backing))
+            return std::nullopt;
+        return getPointerBlockResidue(*backing);
+    };
+    const auto isPackedComplexView = [](mlir::Value tensor) {
+        auto view = tensor.getDefiningOp<ComplexComponentViewOp>();
+        return view && getComplexComponentType(view.getSource().getType().getPtr().getPointee());
+    };
+    if (src == AddressSpace::ub && dst == AddressSpace::l1) {
+        auto srcResidue = getPackedComplexResidue(getSrc());
+        auto dstResidue = getPackedComplexResidue(getDst());
+        if ((srcResidue && *srcResidue != 0) || (dstResidue && *dstResidue != 0))
+            return emitOpError("complex UB to L1 copy requires both effective tensor addresses to be 32-byte aligned");
+        if (isPackedComplexView(getSrc()) && srcOrigin.size() == 2) {
+            if (srcOrigin[0] != mlir::ShapedType::kDynamic && srcOrigin[0] > kDataCopyMaxBlockCount)
+                return emitOpError("complex UB to L1 copy row count must be at most 4095");
+
+            const int64_t elementBytes = elementStorageBytes(srcTy.getPtr().getPointee());
+            const int64_t blockElements = elementBytes > 0 ? kDataBlockBytes / elementBytes : 0;
+            if (blockElements > 0 && srcOrigin[1] != mlir::ShapedType::kDynamic &&
+                srcTy.getLayout().getLayoutTag() == LayoutTag::RowMajor &&
+                (srcOrigin[1] / blockElements + (srcOrigin[1] % blockElements != 0)) > kDataCopyMaxBlockCount)
+                return emitOpError("complex UB to L1 copy block count must be at most 4095");
+        }
+        if (isPackedComplexView(getSrc()) && (srcTy.getLayout().getLayoutTag() == LayoutTag::zN ||
+                                              srcTy.getLayout().getLayoutTag() == LayoutTag::zNUnAlign)) {
+            llvm::SmallVector<int64_t, 4> shape;
+            if (succeeded(getTlaIndexTreeLeaves(srcTy.getLayout().getShape().getTree(), shape)) && shape.size() == 4 &&
+                shape[3] != mlir::ShapedType::kDynamic && shape[3] > kDataCopyMaxBlockCount)
+                return emitOpError("complex UB to L1 copy block count must be at most 4095");
+        }
+    }
+
+    if (src == AddressSpace::gm && dst == AddressSpace::l1 && srcTy.getLayout().getLayoutTag() == LayoutTag::RowMajor &&
+        dstTy.getLayout().getLayoutTag() == LayoutTag::RowMajor &&
+        failed(verifyGmToL1StridedCopy(*this, srcTy, dstTy, srcOrigin)))
+        return mlir::failure();
+    bool gmUb =
+        (src == AddressSpace::gm && dst == AddressSpace::ub) || (src == AddressSpace::ub && dst == AddressSpace::gm);
     if (getComplexComponentType(srcElement) || getComplexComponentType(dstElement)) {
-        bool gmUb = (src == AddressSpace::gm && dst == AddressSpace::ub) ||
-                    (src == AddressSpace::ub && dst == AddressSpace::gm);
         bool atomic = atomicModeAttr && atomicModeAttr.getAtomicMode() != AtomicMode::none;
         if (!gmUb || getParams() || getCompact() || atomic)
             return emitOpError("complex copy requires GM/UB endpoints and default copy parameters");
@@ -4980,6 +5071,23 @@ mlir::LogicalResult CopyOp::verify()
     if ((isSmallC0Layout(srcTy.getLayout().getLayoutTag()) || isSmallC0Layout(dstTy.getLayout().getLayoutTag())) &&
         failed(verifySmallC0Copy(*this, srcTy, dstTy, srcOrigin)))
         return mlir::failure();
+    if (src == AddressSpace::ub && dst == AddressSpace::ub) {
+        for (auto endpoint : {getSrc(), getDst()}) {
+            if (auto view = endpoint.getDefiningOp<ComplexComponentViewOp>()) {
+                // The same-width view preserves the address of the complex tile.
+                if (auto residue = getTensorBlockResidue(view.getSource()); residue && *residue != 0)
+                    return emitOpError("complex UB to UB copy requires 32-byte aligned starting addresses");
+            }
+        }
+    }
+    if (gmUb) {
+        auto ub = src == AddressSpace::ub ? getSrc() : getDst();
+        if (auto view = ub.getDefiningOp<ComplexComponentViewOp>()) {
+            // The packed view preserves the byte address of its complex source.
+            if (auto address = getTensorBlockResidue(view.getSource()); address && *address != 0)
+                return emitOpError("complex copy requires a 32-byte aligned UB starting address");
+        }
+    }
     if (srcOrigin.size() == 3 || dstOrigin.size() == 3) {
         if (srcOrigin.size() != 3 || dstOrigin.size() != 3 || src != AddressSpace::gm || dst != AddressSpace::l1)
             return emitOpError("batch-matrix copy currently requires two rank-3 GM/L1 tensors");

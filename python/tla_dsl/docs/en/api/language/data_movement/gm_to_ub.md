@@ -55,7 +55,10 @@ Table: `tla.params.CopyPadParams`
 - Pass a static `padding_value` according to the source element dtype. `i1` uses `bool` or `tla.Bool`. Integer types use a bare `int` or a Numeric of the same type. `f16`, `bf16`, `f32`, and `f64` use a bare `float` or a Numeric of the same type. For `hif8`, `f8e4m3fn`, `f8e5m2`, `f4e2m1x2`, `f4e1m2x2`, and `i4x2`, pass an integer to `padding_value` and use the low 8 bits of `padding_value` as the padding byte.
 - A runtime `padding_value` accepts an integer or `index` value, and its bits are interpreted as the source element dtype. The padding value for `i1` must be static.
 - `i64`, `u64`, and `f64` support only zero fill. A static padding value must be `0`. When a runtime value is passed, the backend always fills `0`.
-- Complex copies use contiguous rank-1 `RowMajor` tiles of the same dtype, with static tile shapes and matching static `origin_shape`. Use `params=None` and `scale=None`.
+- Complex copies use rank-1 or rank-2 `RowMajor` tiles of the same dtype, matching valid extents, and unit column strides. The two row strides can differ. For multiple rows, align the UB row stride to 32 bytes and leave room for the full valid row. The UB start address must be 32-byte aligned for rank-2 copies, rank-1 copies with a dynamic shape or valid extent, and padded copies. The caller must ensure this when the address cannot be determined at compile time. Represent higher-dimensional slices with a loop around rank-1 or rank-2 views of the original complex tensors. For software layout conversion, form a row-major physical view for each fractal block. Omit `scale` and `params` for unpadded copies.
+- With `CopyPadParams`, the source and destination row counts match. The destination width covers the source width and both padding counts. For `ComplexFloat16`, pass the raw 32-bit fill pattern as an integer. For `ComplexFloat32`, the DMA padding fill is zero.
+
+For independent axis strides, compute the source and destination offsets from the logical coordinates. When the last axis has a unit stride on both sides, transfer each contiguous row with `tla.copy`. For sampling or an axis permutation within a row, copy one complex element into a 32-byte-aligned UB buffer of at least 32 bytes, load its one-element view, and write to the destination with `UnalignStoreParams`. Reuse the source offset to broadcast, clamp the source coordinate for nearest-value padding, or supply a fill value from a separately initialized UB vector for constant padding. This sequence uses multiple transfers.
 
 ## Support table
 
@@ -70,7 +73,7 @@ Table: left and right padding on the innermost axis
 
 | `src_addr` | `src_layout` | `dst_addr` | `dst_layout` | `dtypes` |
 |----------|------------|----------|------------|--------|
-|`gm`|`RowMajor`|`ub`|`RowMajor`|`f32`,`f16`,`bf16`,`i32`,`u32`,`i16`,`u16`,`i8`,`u8`,`i1`,`i64`,`u64`,`f64`,`hif8`,`f8e4m3fn`,`f8e5m2`,`f4e2m1x2`,`f4e1m2x2`,`i4x2`|
+|`gm`|`RowMajor`|`ub`|`RowMajor`|`ComplexFloat16`,`ComplexFloat32`,`f32`,`f16`,`bf16`,`i32`,`u32`,`i16`,`u16`,`i8`,`u8`,`i1`,`i64`,`u64`,`f64`,`hif8`,`f8e4m3fn`,`f8e5m2`,`f4e2m1x2`,`f4e1m2x2`,`i4x2`|
 |`gm`|`VectorLayout`|`ub`|`VectorLayout`|`f32`,`f16`,`bf16`,`i32`,`u32`,`i16`,`u16`,`i8`,`u8`,`i1`,`i64`,`u64`,`f64`,`hif8`,`f8e4m3fn`,`f8e5m2`,`f4e2m1x2`,`f4e1m2x2`,`i4x2`|
 
 ## Example

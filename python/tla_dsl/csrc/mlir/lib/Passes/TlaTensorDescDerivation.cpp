@@ -557,7 +557,7 @@ mlir::LogicalResult TensorDescriptorDerivation::derive(mlir::func::FuncOp funcOp
             }
             TensorDescriptor desc = parent->second;
             OpBuilder builder(view);
-            if (failed(lowerComplexComponentDescriptor(builder, op, desc, view.getSource().getType().getPtr()))) {
+            if (failed(lowerComplexComponentDescriptor(builder, op, desc, view.getResult().getType().getPtr()))) {
                 derivationFailed = true;
                 return;
             }

@@ -1,0 +1,39 @@
+// RUN: split-file %s %t
+// RUN: %python %t/emit.py %tla_lit_src flat 32 | %tla_compile - -o - | %filecheck %s --check-prefix=FLAT32
+// RUN: %python %t/emit.py %tla_lit_src flat 64 | %tla_compile - -o - | %filecheck %s --check-prefix=FLAT64
+// RUN: %python %t/emit.py %tla_lit_src padded 32 | %tla_compile - -o - | %filecheck %s --check-prefix=FLAT32
+// RUN: %python %t/emit.py %tla_lit_src padded 64 | %tla_compile - -o - | %filecheck %s --check-prefix=FLAT64
+// RUN: %python %t/emit.py %tla_lit_src strided 32 | %tla_compile - -o - | %filecheck %s --check-prefix=STRIDED32
+// RUN: %python %t/emit.py %tla_lit_src strided 64 | %tla_compile - -o - | %filecheck %s --check-prefix=STRIDED64
+// RUN: %python %t/emit.py %tla_lit_src nd2nz 32 | %tla_compile - -o - | %filecheck %s --check-prefix=ND2NZ
+// RUN: %python %t/emit.py %tla_lit_src dn2nz 32 | %tla_compile - -o - | %filecheck %s --check-prefix=DN2NZ
+//
+// FLAT32: call @copy_gm_VectorLayout_to_l1_VectorLayout_uint32_t
+// FLAT64: call @copy_gm_VectorLayout_to_l1_VectorLayout_uint64_t
+// STRIDED32: call @copy_gm_RowMajor_to_l1_RowMajor_uint32_t
+// STRIDED64: call @copy_gm_RowMajor_to_l1_RowMajor_uint64_t
+// ND2NZ: call @copy_gm_RowMajor_to_l1_zN_uint32_t
+// DN2NZ: call @copy_gm_ColumnMajor_to_l1_nZ_uint32_t
+
+//--- emit.py
+import sys
+from pathlib import Path
+
+from catlass import tla
+
+sys.path.insert(0, str(Path(sys.argv[1]).parent / "end_to_end"))
+from gm_l1_complex_copy import PAD_BITS, gm_l1_complex_copy
+
+mode = sys.argv[2]
+wide = sys.argv[3] == "64"
+dtype = tla.ComplexFloat32 if wide else tla.ComplexFloat16
+block = 4 if wide else 8
+if mode == "strided":
+    extent = 6 * block
+elif mode in ("nd2nz", "dn2nz"):
+    extent = 16 * 16
+else:
+    extent = block - 2 if mode == "padded" else block
+src = tla.make_fake_tensor(dtype, (extent,), (1,), layout_tag=tla.arch.RowMajor)
+seed = tla.make_fake_tensor(tla.UInt32, (72,), (1,), layout_tag=tla.arch.VectorLayout)
+print(gm_l1_complex_copy.dump_mlir(type_args=(src, seed, mode, 0 if wide else PAD_BITS)))

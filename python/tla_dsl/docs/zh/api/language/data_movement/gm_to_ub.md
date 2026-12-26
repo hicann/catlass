@@ -55,7 +55,10 @@ tla.copy(dst: Tensor, src: Tensor, params: CopyParams | None = None, *, scale: T
 - 静态 `padding_value` 按源元素 dtype 传入。`i1` 使用 `bool` 或 `tla.Bool`，整数类型使用裸 `int` 或同类型 Numeric，`f16`、`bf16`、`f32` 和 `f64` 使用裸 `float` 或同类型 Numeric。对于 `hif8`、`f8e4m3fn`、`f8e5m2`、`f4e2m1x2`、`f4e1m2x2` 和 `i4x2`，向 `padding_value` 传入整数，取 `padding_value` 的低 8 位作为填充字节。
 - 运行期 `padding_value` 接受整型或 `index` 值，其二进制位按源元素 dtype 解释。`i1` 的填充值必须是静态值。
 - `i64`、`u64` 和 `f64` 只支持零填充。静态填充值须为 `0`，传入运行期值时后端始终填 `0`。
-- 复数搬运使用同类型的一维连续 `RowMajor` tile。两端 tile 形状均为静态，且静态 `origin_shape` 相同。使用 `params=None` 和 `scale=None`。
+- 复数搬运使用同类型的一维或二维 `RowMajor` tile。两端有效尺寸匹配，列步长为 1，行步长可以不同。多行搬运时，UB 行步长须按 32 字节对齐，并容纳完整的有效行。二维搬运、形状或有效尺寸为动态值的一维搬运以及填充搬运，UB 起始地址须按 32 字节对齐。编译期无法确定地址时，由调用方保证。高维切片在循环中为原复数张量构造一维或二维视图。软件布局转换为每个分形块构造行主序物理视图。普通搬运省略 `scale` 和 `params`。
+- 使用 `CopyPadParams` 时，两端行数相同，目的行宽包含源行宽和两侧补位。对于 `ComplexFloat16`，以整数传入 32 位填充位型。对于 `ComplexFloat32`，DMA 补位值为零。
+
+对于各轴步长独立的搬运，根据逻辑坐标计算源和目的偏移。两端最内轴步长都为 1 时，可用 `tla.copy` 逐行搬运。遇到行内采样或轴置换时，先将一个复数元素搬到起址按 32 字节对齐、容量至少为 32 字节的 UB 缓冲区，再加载单元素视图，并用 `UnalignStoreParams` 写入目的位置。重复使用源偏移可实现广播，裁剪源坐标可实现最近值填充，也可用另一个已填充的 UB 向量提供常量。此序列会执行多次搬运。
 
 ## 支持表
 
@@ -70,7 +73,7 @@ tla.copy(dst: Tensor, src: Tensor, params: CopyParams | None = None, *, scale: T
 
 | `src_addr` | `src_layout` | `dst_addr` | `dst_layout` | `dtypes` |
 |----------|------------|----------|------------|--------|
-|`gm`|`RowMajor`|`ub`|`RowMajor`|`f32`,`f16`,`bf16`,`i32`,`u32`,`i16`,`u16`,`i8`,`u8`,`i1`,`i64`,`u64`,`f64`,`hif8`,`f8e4m3fn`,`f8e5m2`,`f4e2m1x2`,`f4e1m2x2`,`i4x2`|
+|`gm`|`RowMajor`|`ub`|`RowMajor`|`ComplexFloat16`,`ComplexFloat32`,`f32`,`f16`,`bf16`,`i32`,`u32`,`i16`,`u16`,`i8`,`u8`,`i1`,`i64`,`u64`,`f64`,`hif8`,`f8e4m3fn`,`f8e5m2`,`f4e2m1x2`,`f4e1m2x2`,`i4x2`|
 |`gm`|`VectorLayout`|`ub`|`VectorLayout`|`f32`,`f16`,`bf16`,`i32`,`u32`,`i16`,`u16`,`i8`,`u8`,`i1`,`i64`,`u64`,`f64`,`hif8`,`f8e4m3fn`,`f8e5m2`,`f4e2m1x2`,`f4e1m2x2`,`i4x2`|
 
 ## 调用示例

@@ -45,6 +45,11 @@ Table: `tla.params.CopyPadParams`
 - On Ascend 950, two views of logical rank 3, `(B, M, N)`, enable batched GM to L1 layout conversion. `f8e4m3fn` and `f8e5m2` support RowMajor to zN and ColumnMajor to nZ. The four GM MX scale routes for `f8e8m0` are in [the MX scale section](gm_to_l1_mx.md). The batch count comes from `origin_shape[0]`. The source and destination matrix pitches each come from the leading-dimension stride of that layout, in elements. Inner matrix strides keep their two-dimensional meaning. The logical extents on both ends must match, including runtime values. When the batch count or a matrix extent is zero, no DMA is issued. Other three-dimensional layout and dtype combinations fail at compile time and do not fall back to a two-dimensional copy.
 - A batched copy requires `params=None` and `scale=None`. The batch count is 0 to 65535. The destination batch stride is positive, 32-byte aligned, and no more than 65535 blocks of 32 bytes. Runtime geometry must meet the same constraints. The caller provides enough underlying storage and keeps the destination matrices from overlapping. An interleaved NZ layout is allowed.
 - A contiguous flat `GM` to `L1` copy uses rank-1 `VectorLayout` (see the support table on this page). Left and right padding is applied only on that axis. Dtypes are in "one-dimensional vector, left and right padding" in the support table on this page. A matrix copy omits `params`.
+- Matching `ComplexFloat16` or `ComplexFloat32` views can use flat `VectorLayout` with or without padding. `ComplexFloat16` also supports RowMajor to zN and ColumnMajor to nZ, preserving each complex element's bit pattern.
+- For a complex copy without padding, the destination must cover the source along each logical axis. An NZ destination starts on a C0 boundary of the packed axis and uses a C0-aligned pitch that covers the source.
+- For a strided complex copy, use rank-2 `RowMajor` views with the same static `origin_shape` and unit inner strides. The L1 start address must be aligned to 32 bytes. The row count is 0 to 4095. The row length and each nonnegative gap between rows are expressed in 32-byte blocks and must fit in 16 unsigned bits. A zero row count or row length skips the copy. Omit `params` and `scale`.
+- A complex DLPack buffer can be bound as a contiguous one-dimensional `RowMajor` tensor. Inside the kernel, pass its `ptr` and the desired copy layout to `tla.make_tensor`.
+- For padded `ComplexFloat16`, pass a 32-bit unsigned bit pattern in `padding_value`, with the real component in the low 16 bits. `ComplexFloat32` supports zero fill. A static padding value must be zero. Runtime padding values for `ComplexFloat32` are treated as zero.
 - A padding side count must not be bool, `tla.Bool`, or i1. A static side must satisfy padding bytes ≤ 32. When both extents are static, the destination innermost axis is at least the source innermost axis plus `left_padding` plus `right_padding`.
 - Pass a static `padding_value` according to the source element dtype. `i1` uses `bool` or `tla.Bool`. Integer types use a bare `int` or a Numeric of the same type. `f16`, `bf16`, `f32`, and `f64` use a bare `float` or a Numeric of the same type. For `hif8`, pass an integer and use its low 8 bits as the padding byte.
 - A runtime `padding_value` accepts an integer or `index` value, and its bits are interpreted as the source element dtype. The padding value for `i1` must be static.
@@ -60,20 +65,21 @@ Table: matrix and vector copy
 
 | `src_addr` | `src_layout` | `dst_addr` | `dst_layout` | `dtypes` |
 |----------|------------|----------|------------|--------|
-|`gm`|`RowMajor`|`l1`|`zN`|`f32`,`f16`,`bf16`,`i8`,`i1`,`hif8`,`i16`,`i32`,`u8`,`u16`,`u32`,`f8e4m3fn`,`f8e5m2`,`f4e2m1`,`f4e1m2`|
-|`gm`|`ColumnMajor`|`l1`|`nZ`|`f32`,`f16`,`bf16`,`i8`,`i1`,`hif8`,`i16`,`i32`,`u8`,`u16`,`u32`,`f8e4m3fn`,`f8e5m2`,`f4e2m1`,`f4e1m2`|
+|`gm`|`RowMajor`|`l1`|`RowMajor`|`complex<f16>`,`complex<f32>`|
+|`gm`|`RowMajor`|`l1`|`zN`|`f32`,`f16`,`bf16`,`i8`,`i1`,`hif8`,`i16`,`i32`,`u8`,`u16`,`u32`,`f8e4m3fn`,`f8e5m2`,`f4e2m1`,`f4e1m2`,`complex<f16>`|
+|`gm`|`ColumnMajor`|`l1`|`nZ`|`f32`,`f16`,`bf16`,`i8`,`i1`,`hif8`,`i16`,`i32`,`u8`,`u16`,`u32`,`f8e4m3fn`,`f8e5m2`,`f4e2m1`,`f4e1m2`,`complex<f16>`|
 |`gm`|`RowMajor`|`l1`|`zNSmallC0`|`f32`,`f16`,`bf16`,`i8`,`i1`,`hif8`,`i16`,`i32`,`u8`,`u16`,`u32`,`f8e4m3fn`,`f8e5m2`,`f4e2m1`,`f4e1m2`|
 |`gm`|`ColumnMajor`|`l1`|`nZSmallC0`|`f32`,`f16`,`bf16`,`i8`,`i1`,`hif8`,`i16`,`i32`,`u8`,`u16`,`u32`,`f8e4m3fn`,`f8e5m2`,`f4e2m1`,`f4e1m2`|
 |`gm`|`zN`|`l1`|`zN`|`f32`,`f16`,`bf16`,`i8`,`i16`,`i32`,`u8`,`u16`,`u32`,`i1`,`hif8`,`f8e4m3fn`,`f8e5m2`,`f4e2m1`,`f4e1m2`|
 |`gm`|`nZ`|`l1`|`nZ`|`f32`,`f16`,`bf16`,`i8`,`i16`,`i32`,`u8`,`u16`,`u32`,`i1`,`hif8`,`f8e4m3fn`,`f8e5m2`,`f4e2m1`,`f4e1m2`|
 |`gm`|`zNUnAlign`|`l1`|`zNUnAlign`|`f16`,`bf16`,`f32`,`i32`,`u32`,`i8`,`u8`,`hif8`,`f8e4m3fn`,`f8e5m2`|
-|`gm`|`VectorLayout`|`l1`|`VectorLayout`|`f32`,`f16`,`bf16`,`i8`,`i1`,`i16`,`i32`,`i64`,`u8`,`u16`,`u32`,`u64`,`f64`,`f8e4m3fn`,`f8e5m2`,`hif8`|
+|`gm`|`VectorLayout`|`l1`|`VectorLayout`|`f32`,`f16`,`bf16`,`i8`,`i1`,`i16`,`i32`,`i64`,`u8`,`u16`,`u32`,`u64`,`f64`,`f8e4m3fn`,`f8e5m2`,`hif8`,`complex<f16>`,`complex<f32>`|
 
 Table: one-dimensional vector, left and right padding
 
 | `src_addr` | `src_layout` | `dst_addr` | `dst_layout` | `dtypes` |
 |----------|------------|----------|------------|--------|
-|`gm`|`VectorLayout`|`l1`|`VectorLayout`|`f32`,`f16`,`bf16`,`i32`,`u32`,`i16`,`u16`,`i8`,`u8`,`i1`,`i64`,`u64`,`f64`,`hif8`|
+|`gm`|`VectorLayout`|`l1`|`VectorLayout`|`f32`,`f16`,`bf16`,`i32`,`u32`,`i16`,`u16`,`i8`,`u8`,`i1`,`i64`,`u64`,`f64`,`hif8`,`complex<f16>`,`complex<f32>`|
 
 ## Example
 

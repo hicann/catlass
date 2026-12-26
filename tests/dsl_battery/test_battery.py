@@ -145,6 +145,7 @@ GM_L1_BOOL_HIF8_CASES = (
     "nd2nz-hif8",
     "nd2nz-i8",
 )
+GM_L1_COMPLEX_CASE_ID = "gm-l1-complex-copy"
 GM_L1_BOOL_HIF8_CASE_IDS = {f"gm-l1-bool-hif8-{case}" for case in GM_L1_BOOL_HIF8_CASES}
 HOST_DLPACK_GM_L1_CASES = {
     f"host-dlpack-{layout.lower()}-gm-l1": layout
@@ -347,19 +348,34 @@ def _cases(device: int) -> Iterator[tuple[str, list[list[str]]]]:
                     ]],
                 )
 
-    # --- mx_mmad with --bias: bias only changes the mmad_mx call and the
-    # GM -> L1 -> biasbuf staging; the operand copies into L0A/L0B are the same
-    # non-bias paths already covered above. One fp8 and one fp4 case on row/col
-    # are enough to exercise the bias interface. The bias tile is VectorLayout,
-    # so these cases also exercise the flat GM -> L1 / L1 -> biasbuf copy routes.
-    for case in ("f8e4m3fn,f8e5m2", "f4e2m1"):
-        yield (
-            f"mx-mmad-bias-{case.replace(',', '-')}-rowcol",
-            [[
-                "tla/kernel/matmul/mx_mmad/mx_matmul.py", "--case", case,
-                "--layout-a", "row", "--layout-b", "col", "--bias", *dev,
-            ]],
-        )
+    # --- mx_mmad with bias: the same kernel plus a 1 x N fp32 row that travels
+    # GM -> L1 -> biasbuf once per block and is consumed by the first mmad_mx of
+    # that block. The bias tile is VectorLayout, so these cases also exercise the flat
+    # GM -> L1 / L1 -> biasbuf copy routes end to end.
+    #
+    # Deliberately fewer axes than the plain mx-mmad block above: the bias
+    # pipeline does not depend on the operand format or on the scale-block
+    # orientation, so one fp8 pair across all four layouts plus both fp4
+    # encodings pins everything that can differ -- and still runs the unaligned
+    # shape, where the last block's bias slice is shorter than the tile.
+    for case, bias_layouts in (
+        ("f8e4m3fn,f8e5m2", (("row", "row"), ("row", "col"), ("col", "row"), ("col", "col"))),
+        ("f4e2m1", (("row", "col"),)),
+        ("f4e1m2", (("row", "col"),)),
+    ):
+        for shape_label, shape_args in (
+            ("regular", []),
+            ("unaligned", ["--m", "333", "--n", "444", "--k", "535"]),
+        ):
+            for la, lb in bias_layouts:
+                yield (
+                    f"mx-mmad-bias-{case.replace(',', '-')}-{la}{lb}-{shape_label}",
+                    [[
+                        "tla/kernel/matmul/mx_mmad/mx_matmul.py", "--case", case,
+                        "--layout-a", la, "--layout-b", lb,
+                        *shape_args, "--bias", *dev,
+                    ]],
+                )
 
     for script, label in (
         ("basic_matmul_mutex.py", "mutex"),
@@ -767,6 +783,7 @@ def _cases(device: int) -> Iterator[tuple[str, list[list[str]]]]:
         [["end_to_end/gm_ub_copy_pad.py", *dev]],
     )
     yield "gm-ub-compact-copy", [["end_to_end/gm_ub_compact_copy.py", *dev]]
+    yield "gm-ub-complex-copy", [["end_to_end/complex_gm_ub_copy.py", *dev]]
 
     # --- scalar dcache maintenance: dcci_cacheline / dcci_cachelines / dci ---
     # The GM cases dirty one GM word from the kernel and the host reads it back,
@@ -1498,6 +1515,7 @@ def _cases(device: int) -> Iterator[tuple[str, list[list[str]]]]:
         )
     yield ("vector-complex-add", [["end_to_end/complex_add.py", *dev]])
     yield ("vector-complex-register-transfer", [["end_to_end/complex_register_transfer.py", *dev]])
+    yield ("vector-complex-ub-copy", [["end_to_end/complex_ub_to_ub.py", *dev]])
     yield (
         "vector-ssa-x2-ub-ordering",
         [["end_to_end/vector_ssa_x2_ub_ordering.py", *dev]],
@@ -2040,6 +2058,10 @@ def _cases(device: int) -> Iterator[tuple[str, list[list[str]]]]:
             f"l1-{target}-block-copy",
             [["end_to_end/l1_block_copy.py", *dev, "--case", target]],
         )
+    yield (
+        "complex-ub-to-l1-workspace",
+        [["end_to_end/complex_ub_to_l1_workspace.py", *dev]],
+    )
 
     for m, n in ((64, 64), (32, 48)):
         for dtype in ("f32", "i32"):
@@ -2092,6 +2114,7 @@ def _cases(device: int) -> Iterator[tuple[str, list[list[str]]]]:
             f"gm-l1-bool-hif8-{case}",
             [["end_to_end/gm_l1_bool_hif8_copy.py", *dev, "--case", case]],
         )
+    yield (GM_L1_COMPLEX_CASE_ID, [["end_to_end/gm_l1_complex_copy.py", *dev]])
 
 
     # --- print_tensor, local AIC storage ---
@@ -2174,6 +2197,7 @@ def test_case(case_id: str, device: int) -> None:
         or case_id in L1_FILL_CASE_IDS
         or case_id in VECTOR_LAYOUT_GM_L1_CASE_IDS
         or case_id in GM_L1_BOOL_HIF8_CASE_IDS
+        or case_id == GM_L1_COMPLEX_CASE_ID
         or case_id in HOST_DLPACK_GM_L1_CASES
     ):
         from catlass.base_dsl.runtime import ascend_debug_fifo

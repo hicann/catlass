@@ -1169,6 +1169,32 @@ struct CopyGmToL1<
     }
 };
 
+/// TLA specialization for Ascend950, RowMajor in and RowMajor A1 out.
+template <class Element, class LayoutSrc, class LayoutDst, class CoordSrc, class CoordDst>
+struct TileCopyTla<
+    Arch::Ascend950, tla::Tensor<AscendC::GlobalTensor<Element>, LayoutSrc, CoordSrc, AscendC::TPosition::GM>,
+    tla::Tensor<AscendC::LocalTensor<Element>, LayoutDst, CoordDst, AscendC::TPosition::A1>,
+    std::enable_if_t<tla::detail::isRowMajor<LayoutSrc>::value && tla::detail::isRowMajor<LayoutDst>::value>> {
+    template <class TensorDst, class TensorSrc>
+    CATLASS_DEVICE void operator()(TensorDst const& dstTensor, TensorSrc const& srcTensor)
+    {
+        const uint32_t rows = tla::get<0>(srcTensor.originShape());
+        const uint32_t cols = tla::get<1>(srcTensor.originShape());
+        if (rows == 0 || cols == 0)
+            return;
+
+        // A single row does not use either leading stride after applying the coordinates.
+        const layout::RowMajor srcLayout(rows, cols, rows == 1 ? cols : tla::get<0>(srcTensor.stride()));
+        const layout::RowMajor dstLayout(rows, cols, rows == 1 ? cols : tla::get<0>(dstTensor.stride()));
+        const auto srcOffset = srcTensor.layout()(srcTensor.coord());
+        const auto dstOffset = dstTensor.layout()(dstTensor.coord());
+        CopyGmToL1<
+            Arch::Ascend950, Gemm::GemmType<Element, layout::RowMajor>,
+            Gemm::GemmType<Element, layout::RowMajor, AscendC::TPosition::A1>>{}(
+            dstTensor.data()[dstOffset], srcTensor.data()[srcOffset], dstLayout, srcLayout);
+    }
+};
+
 /// Partial specialization for Ascend950, ColumnMajor in and nN out.
 template <class Element, AscendC::TPosition Position>
 struct CopyGmToL1<

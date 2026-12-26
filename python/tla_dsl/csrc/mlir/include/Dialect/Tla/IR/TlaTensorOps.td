@@ -300,7 +300,7 @@ def Tla_TileViewOp : Tla_Op<"tile_view", []> {
 }
 
 def Tla_ComplexComponentViewOp : Tla_Op<"complex_component_view", [Pure]> {
-  let summary = "View a complex tensor as interleaved floating-point components";
+  let summary = "View complex storage as floating-point components or same-width unsigned elements";
   let arguments = (ins Tla_TensorType:$source);
   let results = (outs Tla_TensorType:$result);
   let assemblyFormat = "$source attr-dict `:` qualified(type($source)) `->` qualified(type($result))";

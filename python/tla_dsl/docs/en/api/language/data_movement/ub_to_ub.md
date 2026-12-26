@@ -33,13 +33,14 @@ Copy a tile again inside UB. When the source and the destination are both `RowMa
 ## Constraints
 
 - Count whole 32-byte blocks, and round the row up. The copy is rejected when the start is not 32-byte aligned, or when a multi-row pitch cannot hold the length after the row is rounded up.
+- Matching `ComplexFloat16` or `ComplexFloat32` RowMajor tiles support contiguous copies and independent source and destination row pitches. The two rank-1 or rank-2 windows must have equal valid extents. Shapes and pitches count complex elements. The copy preserves the bits of both components.
 - When the destination tag is `ColumnMajor`, the copy is a transpose. The tile must be a whole `16×C0` block. A 1-byte type is `32×32`.
 
 ## Support table
 
 | `src_addr` | `src_layout` | `dst_addr` | `dst_layout` | `dtypes` |
 |----------|------------|----------|------------|--------|
-|`ub`|`RowMajor`|`ub`|`RowMajor`|`f32`,`f16`,`bf16`,`i32`,`i16`,`i8`,`i1`,`u32`,`u16`,`u8`,`i64`,`u64`,`f64`,`f8e4m3fn`,`f8e5m2`,`f8e8m0`,`f4e2m1`,`f4e1m2`,`hif8`,`i4x2`|
+|`ub`|`RowMajor`|`ub`|`RowMajor`|`f32`,`f16`,`bf16`,`i32`,`i16`,`i8`,`i1`,`u32`,`u16`,`u8`,`i64`,`u64`,`f64`,`f8e4m3fn`,`f8e5m2`,`f8e8m0`,`f4e2m1`,`f4e1m2`,`hif8`,`i4x2`,`complex32`,`complex64`|
 |`ub`|`RowMajor`|`ub`|`ColumnMajor`|`f32`,`f16`,`bf16`,`i32`,`i16`,`i8`,`i1`,`u32`,`u16`,`u8`,`f8e4m3fn`,`f8e5m2`,`f8e8m0`,`hif8`,`i4x2`|
 
 ## Example

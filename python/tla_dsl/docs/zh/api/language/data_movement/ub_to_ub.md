@@ -33,13 +33,14 @@ tla.copy(dst: Tensor, src: Tensor, params: CopyParams | None = None, *, scale: T
 ## 约束
 
 - 按整 32 字节块计数，行向上取整。起点不是 32 字节对齐，或多行 pitch 放不下行取整后的长度时，拒绝。
+- 两端同为 `ComplexFloat16` 或同为 `ComplexFloat32` 的 RowMajor 窗口支持连续搬运和源、目的行距独立的分块搬运。一维或二维的两个窗口须具有相同的有效范围。形状和行距以复数元素计，搬运保留实部和虚部的原始位型。
 - 目的 tag 为 `ColumnMajor` 时是转置：tile 必须是整块 `16×C0`；1 字节类型是 `32×32`。
 
 ## 支持表
 
 | `src_addr` | `src_layout` | `dst_addr` | `dst_layout` | `dtypes` |
 |----------|------------|----------|------------|--------|
-|`ub`|`RowMajor`|`ub`|`RowMajor`|`f32`,`f16`,`bf16`,`i32`,`i16`,`i8`,`i1`,`u32`,`u16`,`u8`,`i64`,`u64`,`f64`,`f8e4m3fn`,`f8e5m2`,`f8e8m0`,`f4e2m1`,`f4e1m2`,`hif8`,`i4x2`|
+|`ub`|`RowMajor`|`ub`|`RowMajor`|`f32`,`f16`,`bf16`,`i32`,`i16`,`i8`,`i1`,`u32`,`u16`,`u8`,`i64`,`u64`,`f64`,`f8e4m3fn`,`f8e5m2`,`f8e8m0`,`f4e2m1`,`f4e1m2`,`hif8`,`i4x2`,`complex32`,`complex64`|
 |`ub`|`RowMajor`|`ub`|`ColumnMajor`|`f32`,`f16`,`bf16`,`i32`,`i16`,`i8`,`i1`,`u32`,`u16`,`u8`,`f8e4m3fn`,`f8e5m2`,`f8e8m0`,`hif8`,`i4x2`|
 
 ## 调用示例

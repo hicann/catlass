@@ -1,0 +1,89 @@
+// RUN: split-file %s %t
+// RUN: not %tla_compile %t/source.mlir -o - 2>&1 | FileCheck %s --check-prefix=SOURCE
+// RUN: not %tla_compile %t/destination.mlir -o - 2>&1 | FileCheck %s --check-prefix=DESTINATION
+// RUN: not %tla_compile %t/coordinate.mlir -o - 2>&1 | FileCheck %s --check-prefix=COORDINATE
+
+// SOURCE: complex UB to L1 copy requires both effective tensor addresses to be 32-byte aligned
+// DESTINATION: complex UB to L1 copy requires both effective tensor addresses to be 32-byte aligned
+// COORDINATE: complex UB to L1 copy requires both effective tensor addresses to be 32-byte aligned
+
+//--- source.mlir
+module {
+  tla.func @copy_align() {
+    %0 = tla.alloc_ptr{size_bytes = 2048} -> !tla.ptr<complex<f16>, ub, 32>
+    %1 = tla.alloc_ptr{size_bytes = 2048} -> !tla.ptr<complex<f16>, l1, 512>
+    %2 = tla.make_shape -> !tla.shape<16,8>
+    %3 = tla.make_stride -> !tla.stride<8,1>
+    %4 = tla.make_layout %2, %3 : !tla.shape<16,8>, !tla.stride<8,1> -> !tla.layout<!tla.shape<16,8>, !tla.stride<8,1>, !tla.shape<16,8>, RowMajor>
+    %5 = tla.make_shape -> !tla.shape<(16,1),(8,1)>
+    %6 = tla.make_stride -> !tla.stride<(8,128),(1,128)>
+    %7 = tla.make_shape -> !tla.shape<16,8>
+    %8 = tla.make_layout %5, %6 origin %7 {layoutTag = #tla.layout_tag<zN>} : !tla.shape<(16,1),(8,1)>, !tla.stride<(8,128),(1,128)> origin !tla.shape<16,8> -> !tla.layout<!tla.shape<(16,1),(8,1)>, !tla.stride<(8,128),(1,128)>, !tla.shape<16,8>, zN>
+    %c1 = arith.constant 1 : index
+    %9 = tla.ptr_add %0, %c1 : !tla.ptr<complex<f16>, ub, 32>, index -> !tla.ptr<complex<f16>, ub, 32>
+    %10 = tla.make_coord -> !tla.coord<0,0>
+    %11 = tla.make_tensor %9, %8, %10 : !tla.ptr<complex<f16>, ub, 32>, !tla.layout<!tla.shape<(16,1),(8,1)>, !tla.stride<(8,128),(1,128)>, !tla.shape<16,8>, zN>, !tla.coord<0,0> -> !tla.tensor<!tla.layout<!tla.shape<(16,1),(8,1)>, !tla.stride<(8,128),(1,128)>, !tla.shape<16,8>, zN>, !tla.coord<0,0>, !tla.ptr<complex<f16>, ub, 32>>
+    %c0 = arith.constant 0 : index
+    %12 = tla.ptr_add %1, %c0 : !tla.ptr<complex<f16>, l1, 512>, index -> !tla.ptr<complex<f16>, l1, 512>
+    %13 = tla.make_coord -> !tla.coord<0,0>
+    %14 = tla.make_tensor %12, %8, %13 : !tla.ptr<complex<f16>, l1, 512>, !tla.layout<!tla.shape<(16,1),(8,1)>, !tla.stride<(8,128),(1,128)>, !tla.shape<16,8>, zN>, !tla.coord<0,0> -> !tla.tensor<!tla.layout<!tla.shape<(16,1),(8,1)>, !tla.stride<(8,128),(1,128)>, !tla.shape<16,8>, zN>, !tla.coord<0,0>, !tla.ptr<complex<f16>, l1, 512>>
+    "tla.vector"() ({
+      %15 = tla.complex_component_view %11 : !tla.tensor<!tla.layout<!tla.shape<(16,1),(8,1)>, !tla.stride<(8,128),(1,128)>, !tla.shape<16,8>, zN>, !tla.coord<0,0>, !tla.ptr<complex<f16>, ub, 32>> -> !tla.tensor<!tla.layout<!tla.shape<(16,1),(8,1)>, !tla.stride<(8,128),(1,128)>, !tla.shape<16,8>, zN>, !tla.coord<0,0>, !tla.ptr<ui32, ub, 32>>
+      %16 = tla.complex_component_view %14 : !tla.tensor<!tla.layout<!tla.shape<(16,1),(8,1)>, !tla.stride<(8,128),(1,128)>, !tla.shape<16,8>, zN>, !tla.coord<0,0>, !tla.ptr<complex<f16>, l1, 512>> -> !tla.tensor<!tla.layout<!tla.shape<(16,1),(8,1)>, !tla.stride<(8,128),(1,128)>, !tla.shape<16,8>, zN>, !tla.coord<0,0>, !tla.ptr<ui32, l1, 512>>
+      tla.copy %16, %15 : !tla.tensor<!tla.layout<!tla.shape<(16,1),(8,1)>, !tla.stride<(8,128),(1,128)>, !tla.shape<16,8>, zN>, !tla.coord<0,0>, !tla.ptr<ui32, l1, 512>>, !tla.tensor<!tla.layout<!tla.shape<(16,1),(8,1)>, !tla.stride<(8,128),(1,128)>, !tla.shape<16,8>, zN>, !tla.coord<0,0>, !tla.ptr<ui32, ub, 32>>
+    }) : () -> ()
+    tla.return
+  }
+}
+//--- coordinate.mlir
+module {
+  tla.func @copy_align() {
+    %0 = tla.alloc_ptr{size_bytes = 2048} -> !tla.ptr<complex<f16>, ub, 32>
+    %1 = tla.alloc_ptr{size_bytes = 2048} -> !tla.ptr<complex<f16>, l1, 512>
+    %2 = tla.make_shape -> !tla.shape<16,16>
+    %3 = tla.make_stride -> !tla.stride<16,1>
+    %4 = tla.make_layout %2, %3 : !tla.shape<16,16>, !tla.stride<16,1> -> !tla.layout<!tla.shape<16,16>, !tla.stride<16,1>, !tla.shape<16,16>, RowMajor>
+    %5 = tla.make_shape -> !tla.shape<(16,1),(8,1)>
+    %6 = tla.make_stride -> !tla.stride<(8,128),(1,128)>
+    %7 = tla.make_shape -> !tla.shape<16,8>
+    %8 = tla.make_layout %5, %6 origin %7 {layoutTag = #tla.layout_tag<zN>} : !tla.shape<(16,1),(8,1)>, !tla.stride<(8,128),(1,128)> origin !tla.shape<16,8> -> !tla.layout<!tla.shape<(16,1),(8,1)>, !tla.stride<(8,128),(1,128)>, !tla.shape<16,8>, zN>
+    %9 = tla.make_coord -> !tla.coord<0,1>
+    %10 = tla.make_tensor %0, %4, %9 : !tla.ptr<complex<f16>, ub, 32>, !tla.layout<!tla.shape<16,16>, !tla.stride<16,1>, !tla.shape<16,16>, RowMajor>, !tla.coord<0,1> -> !tla.tensor<!tla.layout<!tla.shape<16,16>, !tla.stride<16,1>, !tla.shape<16,16>, RowMajor>, !tla.coord<0,1>, !tla.ptr<complex<f16>, ub, 32>>
+    %11 = tla.make_coord -> !tla.coord<0,0>
+    %12 = tla.make_tensor %1, %8, %11 : !tla.ptr<complex<f16>, l1, 512>, !tla.layout<!tla.shape<(16,1),(8,1)>, !tla.stride<(8,128),(1,128)>, !tla.shape<16,8>, zN>, !tla.coord<0,0> -> !tla.tensor<!tla.layout<!tla.shape<(16,1),(8,1)>, !tla.stride<(8,128),(1,128)>, !tla.shape<16,8>, zN>, !tla.coord<0,0>, !tla.ptr<complex<f16>, l1, 512>>
+    "tla.vector"() ({
+      %13 = tla.complex_component_view %10 : !tla.tensor<!tla.layout<!tla.shape<16,16>, !tla.stride<16,1>, !tla.shape<16,16>, RowMajor>, !tla.coord<0,1>, !tla.ptr<complex<f16>, ub, 32>> -> !tla.tensor<!tla.layout<!tla.shape<16,16>, !tla.stride<16,1>, !tla.shape<16,16>, RowMajor>, !tla.coord<0,1>, !tla.ptr<ui32, ub, 32>>
+      %14 = tla.complex_component_view %12 : !tla.tensor<!tla.layout<!tla.shape<(16,1),(8,1)>, !tla.stride<(8,128),(1,128)>, !tla.shape<16,8>, zN>, !tla.coord<0,0>, !tla.ptr<complex<f16>, l1, 512>> -> !tla.tensor<!tla.layout<!tla.shape<(16,1),(8,1)>, !tla.stride<(8,128),(1,128)>, !tla.shape<16,8>, zN>, !tla.coord<0,0>, !tla.ptr<ui32, l1, 512>>
+      tla.copy %14, %13 : !tla.tensor<!tla.layout<!tla.shape<(16,1),(8,1)>, !tla.stride<(8,128),(1,128)>, !tla.shape<16,8>, zN>, !tla.coord<0,0>, !tla.ptr<ui32, l1, 512>>, !tla.tensor<!tla.layout<!tla.shape<16,16>, !tla.stride<16,1>, !tla.shape<16,16>, RowMajor>, !tla.coord<0,1>, !tla.ptr<ui32, ub, 32>>
+    }) : () -> ()
+    tla.return
+  }
+}
+//--- destination.mlir
+module {
+  tla.func @copy_align() {
+    %0 = tla.alloc_ptr{size_bytes = 2048} -> !tla.ptr<complex<f16>, ub, 32>
+    %1 = tla.alloc_ptr{size_bytes = 2048} -> !tla.ptr<complex<f16>, l1, 512>
+    %2 = tla.make_shape -> !tla.shape<16,8>
+    %3 = tla.make_stride -> !tla.stride<8,1>
+    %4 = tla.make_layout %2, %3 : !tla.shape<16,8>, !tla.stride<8,1> -> !tla.layout<!tla.shape<16,8>, !tla.stride<8,1>, !tla.shape<16,8>, RowMajor>
+    %5 = tla.make_shape -> !tla.shape<(16,1),(8,1)>
+    %6 = tla.make_stride -> !tla.stride<(8,128),(1,128)>
+    %7 = tla.make_shape -> !tla.shape<16,8>
+    %8 = tla.make_layout %5, %6 origin %7 {layoutTag = #tla.layout_tag<zN>} : !tla.shape<(16,1),(8,1)>, !tla.stride<(8,128),(1,128)> origin !tla.shape<16,8> -> !tla.layout<!tla.shape<(16,1),(8,1)>, !tla.stride<(8,128),(1,128)>, !tla.shape<16,8>, zN>
+    %c0 = arith.constant 1 : index
+    %9 = tla.ptr_add %0, %c0 : !tla.ptr<complex<f16>, ub, 32>, index -> !tla.ptr<complex<f16>, ub, 32>
+    %10 = tla.make_coord -> !tla.coord<0,0>
+    %11 = tla.make_tensor %9, %8, %10 : !tla.ptr<complex<f16>, ub, 32>, !tla.layout<!tla.shape<(16,1),(8,1)>, !tla.stride<(8,128),(1,128)>, !tla.shape<16,8>, zN>, !tla.coord<0,0> -> !tla.tensor<!tla.layout<!tla.shape<(16,1),(8,1)>, !tla.stride<(8,128),(1,128)>, !tla.shape<16,8>, zN>, !tla.coord<0,0>, !tla.ptr<complex<f16>, ub, 32>>
+    %c1 = arith.constant 1 : index
+    %12 = tla.ptr_add %1, %c1 : !tla.ptr<complex<f16>, l1, 512>, index -> !tla.ptr<complex<f16>, l1, 512>
+    %13 = tla.make_coord -> !tla.coord<0,0>
+    %14 = tla.make_tensor %12, %8, %13 : !tla.ptr<complex<f16>, l1, 512>, !tla.layout<!tla.shape<(16,1),(8,1)>, !tla.stride<(8,128),(1,128)>, !tla.shape<16,8>, zN>, !tla.coord<0,0> -> !tla.tensor<!tla.layout<!tla.shape<(16,1),(8,1)>, !tla.stride<(8,128),(1,128)>, !tla.shape<16,8>, zN>, !tla.coord<0,0>, !tla.ptr<complex<f16>, l1, 512>>
+    "tla.vector"() ({
+      %15 = tla.complex_component_view %11 : !tla.tensor<!tla.layout<!tla.shape<(16,1),(8,1)>, !tla.stride<(8,128),(1,128)>, !tla.shape<16,8>, zN>, !tla.coord<0,0>, !tla.ptr<complex<f16>, ub, 32>> -> !tla.tensor<!tla.layout<!tla.shape<(16,1),(8,1)>, !tla.stride<(8,128),(1,128)>, !tla.shape<16,8>, zN>, !tla.coord<0,0>, !tla.ptr<ui32, ub, 32>>
+      %16 = tla.complex_component_view %14 : !tla.tensor<!tla.layout<!tla.shape<(16,1),(8,1)>, !tla.stride<(8,128),(1,128)>, !tla.shape<16,8>, zN>, !tla.coord<0,0>, !tla.ptr<complex<f16>, l1, 512>> -> !tla.tensor<!tla.layout<!tla.shape<(16,1),(8,1)>, !tla.stride<(8,128),(1,128)>, !tla.shape<16,8>, zN>, !tla.coord<0,0>, !tla.ptr<ui32, l1, 512>>
+      tla.copy %16, %15 : !tla.tensor<!tla.layout<!tla.shape<(16,1),(8,1)>, !tla.stride<(8,128),(1,128)>, !tla.shape<16,8>, zN>, !tla.coord<0,0>, !tla.ptr<ui32, l1, 512>>, !tla.tensor<!tla.layout<!tla.shape<(16,1),(8,1)>, !tla.stride<(8,128),(1,128)>, !tla.shape<16,8>, zN>, !tla.coord<0,0>, !tla.ptr<ui32, ub, 32>>
+    }) : () -> ()
+    tla.return
+  }
+}

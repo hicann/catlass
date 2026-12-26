@@ -44,25 +44,27 @@ Value getTensorBaseAddress(OpBuilder& builder, Location loc, Value base)
 }
 
 LogicalResult lowerComplexComponentDescriptor(
-    OpBuilder& builder, Operation* op, TensorDescriptor& desc, ::tla::PtrType logicalPtr)
+    OpBuilder& builder, Operation* op, TensorDescriptor& desc, ::tla::PtrType viewPtr)
 {
     Location loc = op->getLoc();
     Value address = getTensorBaseAddress(builder, loc, desc.base);
     if (!address)
         return op->emitOpError("complex tensor descriptor requires a memref or pointer base");
 
-    Type component = cast<::tla::TlaTensorType>(op->getResult(0).getType()).getPtr().getPointee();
-    bool expandsComponents = component == getComplexComponentType(desc.elementType);
-    auto ptr =
-        ::tla::PtrType::get(builder.getContext(), component, logicalPtr.getAddrspace(), logicalPtr.getAlignment());
-    desc.base = builder.create<::tla::IntToPtrOp>(loc, ptr, castValueToI64(builder, loc, address));
+    Type viewElement = viewPtr.getPointee();
+    desc.base = builder.create<::tla::IntToPtrOp>(loc, viewPtr, castValueToI64(builder, loc, address));
 
     auto originalMemref = cast<MemRefType>(desc.bridgedBaseMemrefType);
-    desc.bridgedBaseMemrefType =
-        MemRefType::get({ShapedType::kDynamic}, component, AffineMap{}, originalMemref.getMemorySpace());
-    desc.elementType = component;
-    if (!expandsComponents)
+    const bool packed = isa<IntegerType>(viewElement);
+    if (packed) {
+        desc.bridgedBaseMemrefType =
+            MemRefType::get(originalMemref.getShape(), viewElement, AffineMap{}, originalMemref.getMemorySpace());
+        desc.elementType = viewElement;
         return success();
+    }
+    desc.bridgedBaseMemrefType =
+        MemRefType::get({ShapedType::kDynamic}, viewElement, AffineMap{}, originalMemref.getMemorySpace());
+    desc.elementType = viewElement;
     Value two = builder.create<arith::ConstantIndexOp>(loc, 2);
     auto doubleIndex = [&](Value value) { return builder.createOrFold<arith::MulIOp>(loc, value, two); };
     desc.shape[1] = doubleIndex(desc.shape[1]);
@@ -1070,10 +1072,17 @@ std::string getCopyRouteCallee(
             return {};
         return Twine("copy_gm_RowMajor_to_l1_zN_").concat(suffix).str();
     }
-    // GM->L1 flat run. A continuous one-dimensional tile is spelled VectorLayout;
-    // RowMajor no longer has a route here. This also carries the per-channel
-    // fixpipe dequant scale tile, which is one packed uint64 word per output
-    // channel, plus general b64 staging (i64 / f64).
+    // Raw complex GM->L1 rows are expressed as same-width unsigned elements.
+    if (*srcSpace == hivm::AddressSpace::GM && *dstSpace == hivm::AddressSpace::L1 &&
+        srcLayout == LayoutTag::RowMajor && dstLayout == LayoutTag::RowMajor && srcElementType == dstElem) {
+        if (srcElementType.isUnsignedInteger(32))
+            return "copy_gm_RowMajor_to_l1_RowMajor_uint32_t";
+        if (srcElementType.isUnsignedInteger(64))
+            return "copy_gm_RowMajor_to_l1_RowMajor_uint64_t";
+        return {};
+    }
+    // GM->L1 flat run. The VectorLayout path also carries the per-channel
+    // FixPipe dequant scale tile and general b64 staging (i64 / f64).
     //
     // 64-bit types remain outside the shared copy suffix lookup. This L1 route and
     // the GM/UB staging routes select their registered 64-bit wrappers explicitly.
@@ -1450,14 +1459,15 @@ static bool isAicTemplateRuntimeCall(StringRef name)
           name.ends_with("_int64_t") || name.ends_with("_double") || name.ends_with("_bool")))
         return false;
 
-    return name.starts_with("copy_gm_RowMajor_to_l1_zN_") || name.starts_with("copy_gm_ColumnMajor_to_l1_nZ_") ||
-           name.starts_with("copy_gm_zN_to_l1_zN_") || name.starts_with("copy_gm_nZ_to_l1_nZ_") ||
-           name.starts_with("copy_l1_zN_to_l0a_zN_") || name.starts_with("copy_l1_nZ_to_l0a_zN_") ||
-           name.starts_with("copy_l1_zN_to_l0b_nZ_") || name.starts_with("copy_l1_nZ_to_l0b_nZ_") ||
-           name.starts_with("copy_l0c_to_ub_RowMajor_") || name.starts_with("copy_l0c_to_ub_L0Clayout_") ||
-           name.starts_with("copy_l0c_to_gm_RowMajor_") || name.starts_with("copy_l0c_to_gm_ColumnMajor_") ||
-           name.starts_with("copy_l0c_to_gm_zN_") || name.starts_with("copy_l0c_to_ub_ColumnMajor_") ||
-           name.starts_with("copy_l0c_to_l1_zN_") || name.starts_with("copy_gm_VectorLayout_to_l1_VectorLayout_") ||
+    return name.starts_with("copy_gm_RowMajor_to_l1_RowMajor_") || name.starts_with("copy_gm_RowMajor_to_l1_zN_") ||
+           name.starts_with("copy_gm_ColumnMajor_to_l1_nZ_") || name.starts_with("copy_gm_zN_to_l1_zN_") ||
+           name.starts_with("copy_gm_nZ_to_l1_nZ_") || name.starts_with("copy_l1_zN_to_l0a_zN_") ||
+           name.starts_with("copy_l1_nZ_to_l0a_zN_") || name.starts_with("copy_l1_zN_to_l0b_nZ_") ||
+           name.starts_with("copy_l1_nZ_to_l0b_nZ_") || name.starts_with("copy_l0c_to_ub_RowMajor_") ||
+           name.starts_with("copy_l0c_to_ub_L0Clayout_") || name.starts_with("copy_l0c_to_gm_RowMajor_") ||
+           name.starts_with("copy_l0c_to_gm_ColumnMajor_") || name.starts_with("copy_l0c_to_gm_zN_") ||
+           name.starts_with("copy_l0c_to_ub_ColumnMajor_") || name.starts_with("copy_l0c_to_l1_zN_") ||
+           name.starts_with("copy_gm_VectorLayout_to_l1_VectorLayout_") ||
            name.starts_with("copy_l1_VectorLayout_to_biasbuf_VectorLayout_") ||
            name.starts_with("copy_l1_RowMajor_to_biasbuf_RowMajor_") ||
            name.starts_with("copy_l1_VectorLayout_to_l0a_VectorLayout_");
