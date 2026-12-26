@@ -298,11 +298,13 @@ ACL_CHECK(aclrtMalloc(reinterpret_cast<void **>(&deviceC), sizeC, ACL_MEM_MALLOC
 
 This section of the code performs the following tasks:
 
-- Selects the architecture and dispatch policy (for Atlas A2 series products and Atlas A3 series products, set `ArchTag = Arch::AtlasA2`; for Ascend 950PR&950DT series products, use `ArchTag = Arch::Ascend950`)
+- Selects the architecture and dispatch policy: this example uses `Arch::AtlasA2` and `Gemm::MmadAtlasA2Pingpong<true>` for Atlas A2 and Atlas A3 series products
 - Defines the tile shapes (must fit L1/L0 capacity; formulas and fp16/int8/fp32 reference: [Deriving TileShape from Hardware Capacity](../2_Design/01_kernel_design/00_basics/atlasA2_hardware_info.md#deriving-tileshape-from-hardware-capacity); worked examples: [TileShape Constraints](./11_matmul_optimization.md#tileshape-constraints))
 - Assembles the Block layer and Kernel layer components
 - Initializes the Device layer adapter
 - Executes the operator
+
+For Ascend 950PR&950DT series products, see [43_ascend950_basic_matmul](../../../examples/43_ascend950_basic_matmul/README_en.md), which uses `Arch::Ascend950` and `Gemm::MmadPingpong`. You can also adapt this example's architecture and dispatch policy using the [migration guide](./others/migration_from_atlasA2_to_Ascend950_guideline.md).
 
 ```cpp
 // Select a dispatch policy
@@ -406,7 +408,7 @@ catlass_example_add_executable(
 )
 ```
 
-Add the new example to the compilation list in [examples/CMakeLists.txt](../../../examples/CMakeLists.txt):
+Add this example to the `EXAMPLE_ATLASA2` compilation list (`CATLASS_ARCH=2201`) in [examples/CMakeLists.txt](../../../examples/CMakeLists.txt). After adapting it for Ascend 950PR&950DT series products, add the target to `EXAMPLE_ASCEND950`. The repository's `43_ascend950_basic_matmul` is already in that list.
 
 ```diff
 set(EXAMPLE_ATLASA2
@@ -416,11 +418,19 @@ set(EXAMPLE_ATLASA2
 )
 ```
 
-After the CANN package is installed and the CANN environment is enabled, run the compilation command (for Ascend 950PR&950DT series products, add `-DCATLASS_ARCH=3510`):
+After installing the CANN package and enabling the environment, build this example in an Atlas A2 or Atlas A3 series product environment. The default architecture is `2201`, so `-DCATLASS_ARCH=2201` may be omitted:
 
 ```bash
-bash scripts/build.sh basic_matmul
+bash scripts/build.sh basic_matmul -DCATLASS_ARCH=2201
 ```
+
+Build example 43 in an Ascend 950PR&950DT series product environment:
+
+```bash
+bash scripts/build.sh 43_ascend950_basic_matmul -DCATLASS_ARCH=3510
+```
+
+To build this document's `basic_matmul` with `-DCATLASS_ARCH=3510`, first adapt it for 950 and add it to `EXAMPLE_ASCEND950`.
 
 ### Run
 
@@ -433,13 +443,22 @@ Run parameter description:
 | k | Number of columns of matrix A / number of rows of matrix B | Positive integer | ≥ 1 |
 | device_id | Device ID | Non-negative integer | 0 ~ number of devices-1, default 0 |
 
+Run the `basic_matmul` example in this document on Atlas A2 and Atlas A3 series products:
+
 ```bash
 cd output/bin
 ./basic_matmul 256 512 1024 0
 ```
 
-Obtain the command output:
+Run example 43 on Ascend 950PR&950DT series products:
 
 ```bash
+cd output/bin
+./43_ascend950_basic_matmul 256 512 1024 0
+```
+
+Obtain the command output:
+
+```text
 Compare success.
 ```

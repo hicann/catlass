@@ -268,11 +268,13 @@ ACL_CHECK(aclrtMalloc(reinterpret_cast<void **>(&deviceC), sizeC, ACL_MEM_MALLOC
 
 这部分代码主要完成以下工作：
 
-- 选择架构和调度策略（Atlas A2系列产品、Atlas A3系列产品设置 `ArchTag = Arch::AtlasA2`，Ascend 950PR&950DT系列产品使用 `ArchTag = Arch::Ascend950`）
+- 选择架构和调度策略：本示例使用 `Arch::AtlasA2` 和 `Gemm::MmadAtlasA2Pingpong<true>`，适用于 Atlas A2系列产品、Atlas A3系列产品
 - 定义Tile形状（须满足 L1/L0 容量；公式与 fp16/int8/fp32 对照见 [从硬件容量反推 TileShape](../2_Design/01_kernel_design/00_basics/atlasA2_hardware_info.md#从硬件容量反推-tileshape)，完整算例见 [TileShape约束](./11_matmul_optimization.md#tileshape约束)）
 - 组装Block层和Kernel层组件
 - 初始化Device层适配器
 - 执行算子
+
+Ascend 950PR&950DT系列产品可参考 [43_ascend950_basic_matmul](../../../examples/43_ascend950_basic_matmul/README.md)，该示例使用 `Arch::Ascend950` 和 `Gemm::MmadPingpong`。也可按[迁移指导](./others/migration_from_atlasA2_to_Ascend950_guideline.md)适配本示例的架构和调度策略。
 
 ```cpp
 // 选择调度策略
@@ -376,7 +378,7 @@ catlass_example_add_executable(
 )
 ```
 
-在[examples/CMakeLists.txt](../../../examples/CMakeLists.txt)中将新增示例加入编译清单，注意根据样例支持的产品形态确认对应编译清单：
+在[examples/CMakeLists.txt](../../../examples/CMakeLists.txt)中，将本示例加入 `EXAMPLE_ATLASA2` 编译清单（`CATLASS_ARCH=2201`）。适配 Ascend 950PR&950DT系列产品后，需将目标加入 `EXAMPLE_ASCEND950`。仓库中的 `43_ascend950_basic_matmul` 已加入该清单。
 
 ```diff
 set(EXAMPLE_ATLASA2
@@ -386,11 +388,19 @@ set(EXAMPLE_ATLASA2
 )
 ```
 
-完成CANN包安装和CANN环境启用后，执行编译命令（若为 Ascend 950PR&950DT系列产品，需要添加`-DCATLASS_ARCH=3510`）：
+安装 CANN 包并启用环境后，在 Atlas A2系列产品、Atlas A3系列产品环境编译本示例。默认架构为 `2201`，可省略 `-DCATLASS_ARCH=2201`：
 
 ```bash
-bash scripts/build.sh basic_matmul
+bash scripts/build.sh basic_matmul -DCATLASS_ARCH=2201
 ```
+
+在 Ascend 950PR&950DT系列产品环境编译 43 号示例：
+
+```bash
+bash scripts/build.sh 43_ascend950_basic_matmul -DCATLASS_ARCH=3510
+```
+
+本文的 `basic_matmul` 须完成 950 适配并加入 `EXAMPLE_ASCEND950`，才能使用 `-DCATLASS_ARCH=3510` 编译。
 
 ### 运行
 
@@ -403,9 +413,18 @@ bash scripts/build.sh basic_matmul
 | k | 矩阵 A 的列数 / 矩阵 B 的行数 | 正整数 | ≥ 1 |
 | device_id | 设备 ID | 非负整数 | 0 ~ 设备总数-1，默认 0 |
 
+在 Atlas A2系列产品、Atlas A3系列产品上运行本文的 `basic_matmul` 示例：
+
 ```bash
 cd output/bin
 ./basic_matmul 256 512 1024 0
+```
+
+运行 Ascend 950PR&950DT系列产品的 43 号示例：
+
+```bash
+cd output/bin
+./43_ascend950_basic_matmul 256 512 1024 0
 ```
 
 获得回显
