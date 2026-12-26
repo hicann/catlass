@@ -93,6 +93,8 @@ Layout tags under `tla.arch` (`_LayoutTag`), used by `make_layout` / `make_tenso
 | `tla.arch.VectorLayout` | Rank-1 contiguous run |
 | `tla.arch.zN` | Fractal zN (Cube A/B staging) |
 | `tla.arch.nZ` | Fractal nZ |
+| `tla.arch.zNSmallC0` | Compact L1 rows for a row-major GM source |
+| `tla.arch.nZSmallC0` | Compact L1 columns for a column-major GM source |
 | `tla.arch.L0Clayout` | L0C accumulator layout |
 | `tla.arch.zNUnAlign` | zN without M-axis fractal blocking |
 | `tla.arch.zZMxScale` | On-chip MX scale for L0A |

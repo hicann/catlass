@@ -455,6 +455,8 @@ DIRECTORY_SECTIONS: list[tuple[str, str]] = [
         "| `tla.arch.VectorLayout` | Rank-1 contiguous run |\n"
         "| `tla.arch.zN` | Fractal zN (Cube A/B staging) |\n"
         "| `tla.arch.nZ` | Fractal nZ |\n"
+        "| `tla.arch.zNSmallC0` | Compact L1 rows for a row-major GM source |\n"
+        "| `tla.arch.nZSmallC0` | Compact L1 columns for a column-major GM source |\n"
         "| `tla.arch.L0Clayout` | L0C accumulator layout |\n"
         "| `tla.arch.zNUnAlign` | zN without M-axis fractal blocking |\n"
         "| `tla.arch.zZMxScale` | On-chip MX scale for L0A |\n"

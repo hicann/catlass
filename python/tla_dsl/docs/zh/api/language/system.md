@@ -97,6 +97,8 @@ Do not regenerate this file from a glossary.
 | `tla.arch.VectorLayout` | 一维连续平铺 |
 | `tla.arch.zN` | 分形 zN（Cube A/B 暂存） |
 | `tla.arch.nZ` | 分形 nZ |
+| `tla.arch.zNSmallC0` | 行主序 GM 源在 L1 中按行紧凑存储 |
+| `tla.arch.nZSmallC0` | 列主序 GM 源在 L1 中按列紧凑存储 |
 | `tla.arch.L0Clayout` | L0C 累加器布局 |
 | `tla.arch.zNUnAlign` | 无 M 轴分形分块的 zN |
 | `tla.arch.zZMxScale` | L0A 片上 MX scale |

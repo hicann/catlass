@@ -882,6 +882,20 @@ std::string getCopyRouteCallee(
     MLIRContext* ctx, StringRef srcAddrspace, StringRef dstAddrspace, ::LayoutTag srcLayout, ::LayoutTag dstLayout,
     Type srcElementType, Type dstElementType, StringRef extraDesc)
 {
+    if (isSmallC0Layout(srcLayout) || isSmallC0Layout(dstLayout)) {
+        auto src = symbolizeAddressSpace(srcAddrspace);
+        auto dst = symbolizeAddressSpace(dstAddrspace);
+        if (!src || !dst || srcElementType != dstElementType ||
+            !isSupportedSmallC0Copy(*src, srcLayout, *dst, dstLayout, srcElementType))
+            return {};
+        StringRef suffix = copyRuntimeElemSuffix(srcElementType);
+        if (suffix.empty())
+            return {};
+        return (Twine("copy_") + srcAddrspace + "_" + stringifyLayoutTag(srcLayout) + "_to_" + dstAddrspace + "_" +
+                stringifyLayoutTag(dstLayout) + "_" + suffix)
+            .str();
+    }
+
     FailureOr<hivm::AddressSpace> srcSpace = resolveHivmAddressSpace(ctx, srcAddrspace);
     FailureOr<hivm::AddressSpace> dstSpace = resolveHivmAddressSpace(ctx, dstAddrspace);
     if (failed(srcSpace) || failed(dstSpace))
@@ -1377,6 +1391,8 @@ void appendGmToL1VectorPadOperands(
 
 static bool isAicTemplateRuntimeCall(StringRef name)
 {
+    if ((name.starts_with("copy_gm_") || name.starts_with("copy_l1_")) && name.contains("SmallC0_"))
+        return true;
     if (name.starts_with("copy_gm_") && name.ends_with("_batch"))
         return true;
     if (name == "mmad_float_float_float" || name == "mmad_half_half_float" || name == "mmad_bf16_bf16_float" ||

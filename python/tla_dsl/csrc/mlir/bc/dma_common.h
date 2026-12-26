@@ -40,6 +40,8 @@ enum class LayoutTag : uint32_t
     RowMajorMxScaleB = 11,
     ColMajorMxScaleB = 12,
     VectorLayout = 13,
+    zNSmallC0 = 14,
+    nZSmallC0 = 15,
 };
 
 /// Unified 4D (12-field) tensor descriptor. Linear layouts (RowMajor/

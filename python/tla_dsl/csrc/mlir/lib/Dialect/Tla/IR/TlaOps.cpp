@@ -10,6 +10,7 @@
 
 #include "Dialect/Tla/IR/TlaOps.h"
 
+#include <algorithm>
 #include <array>
 #include <limits>
 #include <numeric>
@@ -34,6 +35,7 @@
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringSwitch.h"
+#include "llvm/Support/MathExtras.h"
 #include "llvm/Support/raw_ostream.h"
 
 #define GET_OP_CLASSES
@@ -4533,6 +4535,154 @@ mlir::LogicalResult ComplexComponentViewOp::verify()
     return mlir::success();
 }
 
+static mlir::LogicalResult verifySmallC0Storage(CopyOp op, mlir::Value tensor, int64_t bytes, int64_t alignment)
+{
+    auto ptr = mlir::cast<TlaTensorType>(tensor.getType()).getPtr();
+    if (!ptr.getAlignment() || ptr.getAlignment() % alignment)
+        return op.emitOpError("SmallC0 requires pointer alignment in bytes of ") << alignment;
+    auto backing = resolveTensorBacking(tensor);
+    if (failed(backing))
+        return mlir::success();
+
+    // Follow aliases to the allocation. tensor_ptr keeps the base address,
+    // whereas tensor_ptr_with_coord also advances to the start of the view.
+    int64_t offset = 0;
+    mlir::Value base = *backing;
+    while (auto pointer = mlir::dyn_cast<PtrType>(base.getType())) {
+        if (auto recast = base.getDefiningOp<RecastPtrOp>()) {
+            base = recast.getSrc();
+            continue;
+        }
+        int64_t count = 0;
+        if (auto add = base.getDefiningOp<PtrAddOp>()) {
+            auto index = getStaticInteger(add.getOffset());
+            if (!index)
+                return mlir::success();
+            count = *index;
+            base = add.getPtr();
+        } else if (auto alias = base.getDefiningOp<TensorPtrOp>()) {
+            auto root = resolveTensorBacking(alias.getSrc());
+            if (failed(root))
+                return mlir::success();
+            base = *root;
+            continue;
+        } else if (auto view = base.getDefiningOp<TensorPtrWithCoordOp>()) {
+            auto type = mlir::dyn_cast<TlaTensorType>(view.getSrc().getType());
+            llvm::SmallVector<int64_t, 2> coord, stride;
+            if (!type || failed(getTlaIndexTreeLeaves(type.getCoord().getTree(), coord)) ||
+                failed(getTlaIndexTreeLeaves(type.getLayout().getStride().getTree(), stride)) ||
+                coord.size() != stride.size())
+                return op.emitOpError("invalid SmallC0 view offset");
+            for (auto [c, s] : llvm::zip_equal(coord, stride)) {
+                if (!c || !s)
+                    continue;
+                if (mlir::ShapedType::isDynamic(c) || mlir::ShapedType::isDynamic(s))
+                    return mlir::success();
+                int64_t term;
+                if (llvm::MulOverflow(c, s, term) || llvm::AddOverflow(count, term, count))
+                    return op.emitOpError("invalid SmallC0 view offset");
+            }
+            auto root = resolveTensorBacking(view.getSrc());
+            if (failed(root))
+                return mlir::success();
+            base = *root;
+        } else {
+            break;
+        }
+        auto elem = pointer.getPointee();
+        int64_t bits = isPackedFp4Type(elem) ? 4 : elementStorageBits(elem);
+        int64_t delta;
+        if (bits <= 0 || llvm::MulOverflow(count, bits, delta) || delta % 8 ||
+            llvm::AddOverflow(offset, delta / 8, offset))
+            return op.emitOpError("invalid SmallC0 byte offset");
+    }
+    if (auto alloc = base.getDefiningOp<AllocPtrOp>()) {
+        int64_t capacity = alloc.getSizeBytesAttr().getInt();
+        if (offset < 0 || capacity < bytes || offset > capacity - bytes)
+            return op.emitOpError("SmallC0 allocation is too small, required bytes = ") << bytes;
+    } else if (auto raw = base.getDefiningOp<IntToPtrOp>()) {
+        auto address = getStaticInteger(raw.getAddr());
+        if (!address)
+            return mlir::success();
+        const int64_t capacity = ptr.getAddrspace() == AddressSpace::l1 ? 512 * 1024 : 64 * 1024;
+        if (llvm::AddOverflow(offset, *address, offset) || offset < 0 || offset > capacity - bytes)
+            return op.emitOpError("SmallC0 address range exceeds the local memory capacity");
+    }
+    if (offset % alignment)
+        return op.emitOpError("SmallC0 address must be aligned to ") << alignment << " bytes";
+    return mlir::success();
+}
+
+// The compact wrappers consume complete matrices at their base addresses. Check
+// both the unpadded shape and the physical layout before discarding the views.
+static mlir::LogicalResult verifySmallC0Copy(
+    CopyOp op, TlaTensorType src, TlaTensorType dst, llvm::ArrayRef<int64_t> dims)
+{
+    auto from = src.getLayout().getLayoutTag();
+    auto to = dst.getLayout().getLayoutTag();
+    auto elem = src.getPtr().getPointee();
+    if (elem != dst.getPtr().getPointee() ||
+        !isSupportedSmallC0Copy(src.getPtr().getAddrspace(), from, dst.getPtr().getAddrspace(), to, elem))
+        return op.emitOpError("unsupported SmallC0 copy route or element type");
+    if (op.getParams())
+        return op.emitOpError("SmallC0 copy does not accept params");
+    if (dims.size() != 2 || src.getLayout().getOrigin() != dst.getLayout().getOrigin())
+        return op.emitOpError("SmallC0 requires matching static 2D logical shapes");
+
+    const bool upload = src.getPtr().getAddrspace() == AddressSpace::gm;
+    const bool row = (upload ? to : from) == LayoutTag::zNSmallC0;
+    const int64_t groups = dims[row ? 0 : 1], extent = dims[row ? 1 : 0];
+    const int64_t perUnit = isPackedFp4Type(elem) ? 2 : 1;
+    const int64_t unitBytes = isPackedFp4Type(elem) ? 1 : elementStorageBytes(elem);
+    const int64_t width = 4 * perUnit;
+    if (groups < 1 || groups > 16384 || extent < 1 || extent > width || extent % perUnit)
+        return op.emitOpError("SmallC0 requires 1 to 16384 groups of 1 to 4 whole transfer units");
+
+    llvm::SmallVector<int64_t, 4> shape, stride, coord;
+    auto readLayout = [&](TlaTensorType tensor) {
+        shape.clear();
+        stride.clear();
+        coord.clear();
+        return succeeded(getTlaIndexTreeLeaves(tensor.getLayout().getShape().getTree(), shape)) &&
+               succeeded(getTlaIndexTreeLeaves(tensor.getLayout().getStride().getTree(), stride)) &&
+               succeeded(getTlaIndexTreeLeaves(tensor.getCoord().getTree(), coord)) && shape.size() == stride.size() &&
+               coord == llvm::ArrayRef<int64_t>({0, 0});
+    };
+    if (!readLayout(upload ? dst : src) || shape.size() != 2 || shape[row ? 0 : 1] != groups ||
+        shape[row ? 1 : 0] != width || stride[row ? 0 : 1] != width || stride[row ? 1 : 0] != 1)
+        return op.emitOpError("SmallC0 requires a compact L1 layout with zero coordinates");
+    const int64_t l1Bytes = (groups * 4 * unitBytes + 31) / 32 * 32;
+    if (failed(verifySmallC0Storage(op, upload ? op.getDst() : op.getSrc(), l1Bytes, 32)))
+        return mlir::failure();
+    if (upload) {
+        if (!readLayout(src) || shape != dims || stride[row ? 1 : 0] != 1)
+            return op.emitOpError("SmallC0 requires a complete GM matrix with unit inner stride and zero coordinates");
+        int64_t pitch = stride[row ? 0 : 1];
+        if (pitch < extent || pitch % perUnit || pitch / perUnit > ((1LL << 40) - 1) / unitBytes)
+            return op.emitOpError("SmallC0 requires a valid GM pitch in whole transfer units");
+        return mlir::success();
+    }
+
+    // The L0 destination is an ordinary zN or nZ fractal, including the 512-byte tail.
+    const bool a = to == LayoutTag::zN;
+    const int64_t c0 = 32 * perUnit / unitBytes;
+    const int64_t m = (dims[a ? 0 : 1] + 15) / 16;
+    const int64_t k = (dims[a ? 1 : 0] + c0 - 1) / c0;
+    const int64_t fractal = 16 * c0;
+    if (!readLayout(dst) || shape.size() != 4)
+        return op.emitOpError("SmallC0 requires a full L0 fractal layout with zero coordinates");
+    if (!a) {
+        std::rotate(shape.begin(), shape.begin() + 2, shape.end());
+        std::rotate(stride.begin(), stride.begin() + 2, stride.end());
+    }
+    if (shape != llvm::ArrayRef<int64_t>({16, m, c0, k}) ||
+        stride != llvm::ArrayRef<int64_t>({c0, fractal, 1, m * fractal}))
+        return op.emitOpError("SmallC0 requires a contiguous L0 fractal layout");
+    if (m * k > 128)
+        return op.emitOpError("SmallC0 matrix exceeds the 64 KiB L0 operand capacity");
+    return verifySmallC0Storage(op, op.getDst(), m * k * 512, 512);
+}
+
 mlir::LogicalResult CopyOp::verify()
 {
     auto srcTy = mlir::dyn_cast<TlaTensorType>(getSrc().getType());
@@ -4560,6 +4710,9 @@ mlir::LogicalResult CopyOp::verify()
             srcOrigin != dstOrigin)
             return emitOpError("complex copy requires contiguous rank-1 RowMajor tiles with matching static extents");
     }
+    if ((isSmallC0Layout(srcTy.getLayout().getLayoutTag()) || isSmallC0Layout(dstTy.getLayout().getLayoutTag())) &&
+        failed(verifySmallC0Copy(*this, srcTy, dstTy, srcOrigin)))
+        return mlir::failure();
     if (srcOrigin.size() == 3 || dstOrigin.size() == 3) {
         if (srcOrigin.size() != 3 || dstOrigin.size() != 3 || src != AddressSpace::gm || dst != AddressSpace::l1)
             return emitOpError("batch-matrix copy currently requires two rank-3 GM/L1 tensors");

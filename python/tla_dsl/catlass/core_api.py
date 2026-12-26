@@ -3066,6 +3066,7 @@ _CATLASS_BYTE_PER_C0 = 32
 _CATLASS_C0_NUM_PER_FRACTAL = 16
 _MX_SCALE_GM_LAYOUT_TOKENS = frozenset({"RowMajorMxScaleA", "ColMajorMxScaleA", "RowMajorMxScaleB", "ColMajorMxScaleB"})
 _LINEAR_LAYOUT_TOKENS = frozenset({"RowMajor", "ColumnMajor", "VectorLayout"})
+_SMALL_C0_LAYOUT_TOKENS = frozenset({"zNSmallC0", "nZSmallC0"})
 # Orientation of a linear layout, named once. Everything downstream -- stride
 # derivation, the dynamic GM prologue, leading-dim inference -- must ask these
 # rather than compare against "RowMajor"/"ColumnMajor" literally: a tag that is
@@ -3711,6 +3712,16 @@ def _remap_tensor_like_prefix_fields_for_layout_trees(
     c0_num_per_fractal = _CATLASS_C0_NUM_PER_FRACTAL
     origin_shape_tree: tuple[Any, ...] = (rows, cols)
     coord_tree: tuple[Any, ...] = (0, 0)
+
+    if layout_tag in _SMALL_C0_LAYOUT_TOKENS:
+        # The physical group contains four transfer units. FP4 stores two
+        # logical elements in each unit. Keep the original extent for L0.
+        width = 4 * (_FP4_PER_BYTE if dtype in _FP4_FORMATS else 1)
+        if layout_tag == "zNSmallC0":
+            shape, stride = (rows, width), (width, 1)
+        else:
+            shape, stride = (width, cols), (1, width)
+        return _RemappedTensorMetadata(shape, stride, coord_tree, origin_shape_tree, shape, stride)
 
     linear_alignment_elements = _linear_stride_alignment_elements(dtype_size_bits(dtype), linear_stride_alignment_bytes)
 
@@ -5834,6 +5845,8 @@ def _emit_tile_view(
     source_type = _tla_tensor_type_for_mlir_value(source_value)
     if source_type.addrspace == "rmem":
         _op_error("tile_view", "rmem tensors support only scalar element access")
+    if source_type.layout_tag in _SMALL_C0_LAYOUT_TOKENS:
+        _op_error("tile_view", "SmallC0 requires a complete L1 matrix")
     view_ty = _format_tensor_type_descriptor(source_type, shape._components, coord._components)
     result = _tla_ops_gen.tile_view(
         _coerce_type(view_ty),
@@ -6472,6 +6485,7 @@ def make_tensor_like(
         - Must be called inside a `@tla.kernel`-decorated kernel function.
         - The reference tile must provide usable structured tensor metadata.
         - Element type comes from `ptr`'s `!tla.ptr` pointee; only on-chip destination pointers are accepted.
+        - For a static 2D GM matrix, select `tla.arch.zNSmallC0` for `RowMajor` or `tla.arch.nZSmallC0` for `ColumnMajor` to pack each L1 row or column into four transfer units. Each unit holds one element or two packed FP4 elements.
 
         Example:
         ```python
@@ -6640,6 +6654,10 @@ def make_tensor_like(
         addrspace=addr,
         ptr_alignment=ptr_alignment,
     )
+    if layout in _SMALL_C0_LAYOUT_TOKENS or (
+        like_type.layout_tag in _SMALL_C0_LAYOUT_TOKENS and addr in ("l0a", "l0b")
+    ):
+        _check_small_c0_copy("make_tensor_like", like_type, result_desc, getattr(ptr, "_alloc_size_bytes", None))
     ctx = loc.context if loc is not None else mlir_ir.Context.current
     layout_tag_attr = mlir_ir.Attribute.parse(f"#tla.layout_tag<{layout}>", ctx)
     attributes = {"layoutTag": layout_tag_attr}
@@ -6760,46 +6778,35 @@ _L1_TO_L0_2D_DTYPES = (
     "f4e1m2",
 )
 
+_GM_TO_L1_MATRIX_DTYPES = (
+    "f32",
+    "f16",
+    "bf16",
+    "i8",
+    "i1",
+    "hif8",
+    "i16",
+    "i32",
+    "u8",
+    "u16",
+    "u32",
+    "f8e4m3fn",
+    "f8e5m2",
+    "f4e2m1",
+    "f4e1m2",
+)
+# A transpose would need to repack the nibbles across byte boundaries.
+_SMALL_C0_TRANSPOSE_DTYPES = tuple(t for t in _GM_TO_L1_MATRIX_DTYPES if t not in _FP4_FORMATS)
+
 # fmt: off
 # Cube copy
 _SUPPORTED_CUBE_COPY_ROUTES = {
     # (src_addr, src_layout, dst_addr, dst_layout) : dtypes
     # GM->L1
-    ("gm", "RowMajor", "l1", "zN"): (
-        "f32",
-        "f16",
-        "bf16",
-        "i8",
-        # AscendC bool is b8; TileCopyTla accepts bool (SizeOfBits==8).
-        "i1",
-        "hif8",
-        "i16",
-        "i32",
-        "u8",
-        "u16",
-        "u32",
-        "f8e4m3fn",
-        "f8e5m2",
-        "f4e2m1",
-        "f4e1m2",
-    ),
-    ("gm", "ColumnMajor", "l1", "nZ"): (
-        "f32",
-        "f16",
-        "bf16",
-        "i8",
-        "i1",
-        "hif8",
-        "i16",
-        "i32",
-        "u8",
-        "u16",
-        "u32",
-        "f8e4m3fn",
-        "f8e5m2",
-        "f4e2m1",
-        "f4e1m2",
-    ),
+    ("gm", "RowMajor", "l1", "zN"): _GM_TO_L1_MATRIX_DTYPES,
+    ("gm", "ColumnMajor", "l1", "nZ"): _GM_TO_L1_MATRIX_DTYPES,
+    ("gm", "RowMajor", "l1", "zNSmallC0"): _GM_TO_L1_MATRIX_DTYPES,
+    ("gm", "ColumnMajor", "l1", "nZSmallC0"): _GM_TO_L1_MATRIX_DTYPES,
     # A GM tile already laid out in fractal order. The source tag mirrors the
     # destination's zN, and the copy is a plain block move -- no ND -> zN
     # reorder. Only the aligned zN is a GM source here; the tight M-axis packing
@@ -6872,6 +6879,11 @@ _SUPPORTED_CUBE_COPY_ROUTES = {
     ("l1", "VectorLayout", "ub", "VectorLayout"): (*_UB_TO_L1_MATRIX_DTYPES, "f8e8m0"),
     ("l1", "VectorLayout", "biasbuf", "VectorLayout"): ("f32", "i32", "f16", "bf16"),
     ("l1", "RowMajor", "biasbuf", "RowMajor"): ("f32", "i32", "f16", "bf16"),
+
+    # L1->L0 SmallC0 loads expand a compact matrix into complete fractals.
+    ("l1", "zNSmallC0", "l0a", "zN"): _GM_TO_L1_MATRIX_DTYPES,
+    ("l1", "nZSmallC0", "l0a", "zN"): _SMALL_C0_TRANSPOSE_DTYPES,
+    ("l1", "zNSmallC0", "l0b", "nZ"): _SMALL_C0_TRANSPOSE_DTYPES,
 
     # L1->L0 — AscendC LoadData 2dv2 accepts u32 but not u16 on dav-3510.
     ("l1", "zN", "l0a", "zN"): _L1_TO_L0_2D_DTYPES,
@@ -7167,6 +7179,69 @@ def _validate_supported_copy(
         elif key in _SUPPORTED_VECTOR_COPY_ROUTES:
             return dtype in _SUPPORTED_VECTOR_COPY_ROUTES[key]
     return False
+
+
+def _check_small_c0_copy(
+    op: str,
+    src: TlaTensorTypeDescriptor,
+    dst: TlaTensorTypeDescriptor,
+    allocation_bytes: int | None = None,
+) -> None:
+    """Check the complete matrix described by either side of a SmallC0 copy."""
+    from .base_dsl.arch import _get_localmem_align_bytes, get_localmem_capacity_bytes
+
+    dtype = src.element_type
+    if src.layout_tag == "nZSmallC0" and dst.addrspace == "l0b":
+        _op_error(op, "nZSmallC0 cannot be loaded into L0B")
+    route = (src.addrspace, src.layout_tag, dst.addrspace, dst.layout_tag)
+    if dtype != dst.element_type or dtype not in _SUPPORTED_CUBE_COPY_ROUTES.get(route, ()):
+        _op_error(
+            op,
+            f"unsupported SmallC0 route {src.addrspace}({src.layout_tag}, {dtype}) -> "
+            f"{dst.addrspace}({dst.layout_tag}, {dst.element_type})",
+        )
+    origin = src.origin_shape
+    if not _is_flat_pair(origin) or None in origin or origin != dst.origin_shape:
+        _op_error(op, "SmallC0 requires matching static 2D logical shapes")
+    if src.coord != (0, 0) or dst.coord != (0, 0):
+        _op_error(op, "SmallC0 requires zero coordinates")
+
+    l1 = dst if dst.addrspace == "l1" else src
+    row_major = l1.layout_tag == "zNSmallC0"
+    groups, extent = origin if row_major else origin[::-1]
+    per_unit = _FP4_PER_BYTE if dtype in _FP4_FORMATS else 1
+    if not 1 <= groups <= 16384:
+        _op_error(op, "SmallC0 requires 1 to 16384 groups")
+    if extent % per_unit or not 1 <= extent // per_unit <= 4:
+        _op_error(op, "SmallC0 requires 1 to 4 elements per group, or 2, 4, 6 or 8 logical FP4 elements")
+    if src.addrspace == "gm":
+        if src.shape != origin or not _is_flat_pair(src.stride) or None in src.stride:
+            _op_error(op, "SmallC0 requires a complete GM matrix with static strides")
+        pitch, inner = src.stride if row_major else src.stride[::-1]
+        if (
+            inner != 1
+            or pitch < extent
+            or pitch % per_unit
+            or pitch * dtype_size_bits(dtype) // _BITS_PER_BYTE >= 1 << 40
+        ):
+            _op_error(op, "SmallC0 requires a unit inner stride and a valid GM pitch in whole transfer units")
+
+    for tile in (src, dst):
+        if tile.addrspace == "gm":
+            continue
+        expected = _remap_tensor_like_prefix_fields_for_layout_trees(origin, dtype, tile.layout_tag)
+        if expected is None or tile.shape != expected.shape or tile.stride != expected.stride:
+            _op_error(op, "SmallC0 requires compact L1 and complete contiguous L0 layouts")
+        scope = tile.addrspace.upper()
+        alignment = _get_localmem_align_bytes(scope)
+        if tile.ptr_alignment % alignment:
+            _op_error(op, f"SmallC0 requires {alignment}-byte alignment in {scope}")
+        size = math.prod(expected.flat_shape) * dtype_size_bits(dtype) // _BITS_PER_BYTE
+        required = _round_up(size, alignment)
+        if required > get_localmem_capacity_bytes(scope):
+            _op_error(op, f"SmallC0 matrix exceeds {scope} capacity")
+        if tile is dst and allocation_bytes is not None and required > allocation_bytes:
+            _op_error(op, f"SmallC0 requires {required} bytes in {scope}, got {allocation_bytes}")
 
 
 # L0C→UB Fixpipe 1-byte destinations: Fixpipe RoundUp's the UB write extent
@@ -8245,6 +8320,11 @@ def copy(
     same_dtype = src_dtype == dst_dtype
     src_layout = src_desc.layout_tag
     dst_layout = dst_desc.layout_tag
+
+    if src_layout in _SMALL_C0_LAYOUT_TOKENS or dst_layout in _SMALL_C0_LAYOUT_TOKENS:
+        if params is not None or scale is not None:
+            _op_error("copy", "SmallC0 does not accept params or scale")
+        _check_small_c0_copy("copy", src_desc, dst_desc)
 
     src_rank = len(src_desc.origin_shape)
     dst_rank = len(dst_desc.origin_shape)
@@ -20549,6 +20629,8 @@ arch._set("dynamic_ub_size", arch_dynamic_ub_size)
 arch._set("get_program_counter", arch_get_program_counter)
 arch._set("zN", _LayoutTag("zN"))
 arch._set("nZ", _LayoutTag("nZ"))
+arch._set("zNSmallC0", _LayoutTag("zNSmallC0"))
+arch._set("nZSmallC0", _LayoutTag("nZSmallC0"))
 arch._set("zZMxScale", _LayoutTag("zZMxScale"))
 arch._set("nNMxScale", _LayoutTag("nNMxScale"))
 arch._set("RowMajorMxScaleA", _LayoutTag("RowMajorMxScaleA"))
@@ -20915,6 +20997,8 @@ def _resolve_arch_layout_tag(value: Any | None, *, for_op: str) -> str:
     token = _name_token(value)
     if token is None:
         raise TypeError(f"{for_op}: layout sentinel produced no token: {value!r}")
+    if token in _SMALL_C0_LAYOUT_TOKENS:
+        _op_error(for_op, f"create {token} L1 tensors with tla.make_tensor_like")
     return token
 
 

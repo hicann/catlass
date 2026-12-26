@@ -50,6 +50,9 @@ tla.copy(dst: Tensor, src: Tensor, params: CopyParams | None = None, *, scale: T
 - 运行期 `padding_value` 接受整型或 `index` 值，其二进制位按源元素 dtype 解释。`i1` 的填充值必须是静态值。
 - `i64`、`u64` 和 `f64` 只支持零填充。静态填充值须为 `0`，传入运行期值时后端始终填 `0`。
 - **预打包 `GM` tile：** 已按分形顺序存放的缓冲区可用 `zN` 或转置排布的 `nZ` tag 描述，并拷贝到相同布局的 L1 tile，不再重排数据。GM 源 tag 仅使用对齐的 `zN` / `nZ`；M 轴紧凑存储的 `zNUnAlign` 用于 UB->L1，GM 端的 `zNUnAlign` 则表示供 `tla.experimental.img2col` 使用的 NC1HWC0 特征图。两端容量均须覆盖 Padding：`zN` 为 `ceil(M/16) * 16` 行，`nZ` 为 `ceil(M/C0) * C0` 行、`ceil(N/16) * 16` 列；搬运以完整分形为单位，最后一个行组也会完整搬运。
+- SmallC0 将 GM 中的短行或短列存到 L1，每行或每列占 4 个传输单元，未用的单元补零。形状为 `(R, D)` 的 `RowMajor` 源选用 `tla.arch.zNSmallC0`，形状为 `(D, R)` 的 `ColumnMajor` 源选用 `tla.arch.nZSmallC0`。逻辑形状和 dtype 保持不变。省略标签时仍使用标准布局。
+- SmallC0 要求完整的静态二维矩阵，坐标为零，`1 <= R <= 16384`，内维步长为 1。外维步长为静态值，至少为 `D` 个元素且小于 `2**40` 字节。每个传输单元包含 1 个元素（`1 <= D <= 4`）或 2 个打包的 FP4 元素（`D` 取 2、4、6、8，外维步长为偶数）。Bool 每个单元占 1 字节。L1 地址按 32 字节对齐，`4 * R` 个单元的存储空间向上补齐到 32 字节的整数倍。
+- 直接传入 kernel 的 `ColumnMajor` 参数要求紧凑步长 `(1, D)`。若列间有间距，请在 kernel 内通过 `tla.make_tensor` 用实际步长构造 GM 视图，例如形状 `(3, 17)`、步长 `(1, 6)`。
 
 ## 支持表
 
@@ -59,6 +62,8 @@ tla.copy(dst: Tensor, src: Tensor, params: CopyParams | None = None, *, scale: T
 |----------|------------|----------|------------|--------|
 |`gm`|`RowMajor`|`l1`|`zN`|`f32`,`f16`,`bf16`,`i8`,`i1`,`hif8`,`i16`,`i32`,`u8`,`u16`,`u32`,`f8e4m3fn`,`f8e5m2`,`f4e2m1`,`f4e1m2`|
 |`gm`|`ColumnMajor`|`l1`|`nZ`|`f32`,`f16`,`bf16`,`i8`,`i1`,`hif8`,`i16`,`i32`,`u8`,`u16`,`u32`,`f8e4m3fn`,`f8e5m2`,`f4e2m1`,`f4e1m2`|
+|`gm`|`RowMajor`|`l1`|`zNSmallC0`|`f32`,`f16`,`bf16`,`i8`,`i1`,`hif8`,`i16`,`i32`,`u8`,`u16`,`u32`,`f8e4m3fn`,`f8e5m2`,`f4e2m1`,`f4e1m2`|
+|`gm`|`ColumnMajor`|`l1`|`nZSmallC0`|`f32`,`f16`,`bf16`,`i8`,`i1`,`hif8`,`i16`,`i32`,`u8`,`u16`,`u32`,`f8e4m3fn`,`f8e5m2`,`f4e2m1`,`f4e1m2`|
 |`gm`|`zN`|`l1`|`zN`|`f32`,`f16`,`bf16`,`i8`,`i16`,`i32`,`u8`,`u16`,`u32`,`i1`,`hif8`,`f8e4m3fn`,`f8e5m2`,`f4e2m1`,`f4e1m2`|
 |`gm`|`nZ`|`l1`|`nZ`|`f32`,`f16`,`bf16`,`i8`,`i16`,`i32`,`u8`,`u16`,`u32`,`i1`,`hif8`,`f8e4m3fn`,`f8e5m2`,`f4e2m1`,`f4e1m2`|
 |`gm`|`zNUnAlign`|`l1`|`zNUnAlign`|`f16`,`bf16`,`f32`,`i32`,`u32`,`i8`,`u8`,`hif8`,`f8e4m3fn`,`f8e5m2`|
@@ -71,6 +76,25 @@ tla.copy(dst: Tensor, src: Tensor, params: CopyParams | None = None, *, scale: T
 |`gm`|`VectorLayout`|`l1`|`VectorLayout`|`f32`,`f16`,`bf16`,`i32`,`u32`,`i16`,`u16`,`i8`,`u8`,`i1`,`i64`,`u64`,`f64`,`hif8`|
 
 ## 调用示例
+
+对 GM 中连续存储的 Float16 张量 `x`，静态形状为 `(17, 3)` 的行主序视图在 SmallC0 布局下占 `17 * 4 * 2 = 136` 字节。在 L1 分配 160 字节（80 个元素）。[搬到 L0A](l1_to_l0.md) 时需预留两个完整分形。
+
+```python
+ready = tla.flag("ready", tla.pipes.MTE2, tla.pipes.MTE1)
+l1_ptr = tla.allocate(80, tla.Float16, tla.AddressSpace.l1, 32)
+a_ptr = tla.allocate(512, tla.Float16, tla.AddressSpace.l0a, 512)
+with tla.cube():
+    src = tla.make_tensor(
+        x.ptr,
+        tla.make_layout(tla.make_shape(17, 3), tla.make_stride(3, 1), layoutTag=tla.arch.RowMajor),
+    )
+    compact = tla.make_tensor_like(l1_ptr, src, layoutTag=tla.arch.zNSmallC0)
+    tla.copy(compact, src)
+    tla.set_flag(ready)
+    tla.wait_flag(ready)
+    a = tla.make_tensor_like(a_ptr, compact, layoutTag=tla.arch.zN)
+    tla.copy(a, compact)
+```
 
 16×32 的 Float16。行主序 GM 用行距 32，目的 L1 用 `zN`。列主序 GM 的列步长是 1、行步长是 16，目的 L1 用 `nZ`。矩阵拷贝省略 `params`。示例里带 `_addr` 的名字是 kernel 收到的地址。
 

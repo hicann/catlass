@@ -33,6 +33,9 @@ tla.copy(dst: Tensor, src: Tensor, params: CopyParams | None = None, *, scale: T
 ## 约束
 
 - 调用形式是 `tla.copy(dst, src)`，须省略 `params`、`scale` 与 `cache_policy`。
+- 将完整的 [SmallC0 矩阵](gm_to_l1.md) 搬到 L0A 的连续 `zN` tile 或 L0B 的连续 `nZ` tile。两端逻辑形状和 dtype 保持一致，坐标为零。目的地址按 512 字节对齐，按每个分形 512 字节预留完整空间。搬运时对填充区补零。
+- 每个 L0 操作数最多容纳 128 个分形（64 KiB）。可用空间为完整的 64 KiB 时，`zNSmallC0` 到 L0A 最多支持 2048 组。`nZSmallC0` 到 L0A 或 `zNSmallC0` 到 L0B 时，8、16、32 位数据分别最多支持 4096、2048、1024 组。扣除指针偏移后的剩余分配空间必须容纳补齐后的矩阵。
+- `nZSmallC0` 只能搬到 L0A。打包的 FP4 仅支持从 `zNSmallC0` 搬到 L0A。`tla.mmad` 的 dtype 约束单独适用。
 
 ## 支持表
 
@@ -40,9 +43,12 @@ tla.copy(dst: Tensor, src: Tensor, params: CopyParams | None = None, *, scale: T
 |----------|------------|----------|------------|--------|
 |`l1`|`zN`|`l0a`|`zN`|`f32`,`f16`,`bf16`,`i8`,`u32`,`f8e4m3fn`,`f8e5m2`,`hif8`|
 |`l1`|`nZ`|`l0a`|`zN`|`f32`,`f16`,`bf16`,`i8`,`u32`,`f8e4m3fn`,`f8e5m2`,`hif8`|
+|`l1`|`zNSmallC0`|`l0a`|`zN`|`f32`,`f16`,`bf16`,`i8`,`i1`,`hif8`,`i16`,`i32`,`u8`,`u16`,`u32`,`f8e4m3fn`,`f8e5m2`,`f4e2m1`,`f4e1m2`|
+|`l1`|`nZSmallC0`|`l0a`|`zN`|`f32`,`f16`,`bf16`,`i8`,`i1`,`hif8`,`i16`,`i32`,`u8`,`u16`,`u32`,`f8e4m3fn`,`f8e5m2`|
 |`l1`|`VectorLayout`|`l0a`|`VectorLayout`|`f32`,`f16`,`bf16`,`i8`,`f8e4m3fn`,`f8e5m2`,`hif8`|
 |`l1`|`zN`|`l0b`|`nZ`|`f32`,`f16`,`bf16`,`i8`,`u32`,`f8e4m3fn`,`f8e5m2`,`hif8`|
 |`l1`|`nZ`|`l0b`|`nZ`|`f32`,`f16`,`bf16`,`i8`,`u32`,`f8e4m3fn`,`f8e5m2`,`hif8`|
+|`l1`|`zNSmallC0`|`l0b`|`nZ`|`f32`,`f16`,`bf16`,`i8`,`i1`,`hif8`,`i16`,`i32`,`u8`,`u16`,`u32`,`f8e4m3fn`,`f8e5m2`|
 
 ## 调用示例
 

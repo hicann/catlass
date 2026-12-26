@@ -527,6 +527,7 @@ tla.make_tensor_like(ptr: Pointer, like: Tensor, layoutTag: _LayoutTag | None = 
 - 须在 `@tla.kernel` 装饰的 kernel 函数体内调用。
 - 参考 tile 须提供可用的结构化 tensor 元数据。
 - 元素类型来自 `ptr` 的 `!tla.ptr` 指向类型；仅接受片上目标指针。
+- 对于静态二维 GM 矩阵，`RowMajor` 选用 `tla.arch.zNSmallC0`，`ColumnMajor` 选用 `tla.arch.nZSmallC0`，使 L1 中每行或每列占 4 个传输单元。每个单元包含 1 个元素或 2 个打包的 FP4 元素。
 
 调用示例：
 

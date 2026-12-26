@@ -1,0 +1,19 @@
+// RUN: sed 's/!tla.shape<17,3>/!tla.shape<17,5>/' %S/copy-small-c0.mlir | not %tla_compile - -o %t 2>&1 | %filecheck %s --check-prefix=WIDTH
+// RUN: sed 's/stride<4,1>/stride<8,1>/' %S/copy-small-c0.mlir | not %tla_compile - -o %t 2>&1 | %filecheck %s --check-prefix=PITCH
+// RUN: sed 's/stride<6,1>/stride<2,1>/' %S/copy-small-c0.mlir | not %tla_compile - -o %t 2>&1 | %filecheck %s --check-prefix=GM
+// RUN: sed 's/size_bytes = 288/size_bytes = 256/' %S/copy-small-c0.mlir | not %tla_compile - -o %t 2>&1 | %filecheck %s --check-prefix=SHORT
+// RUN: sed 's/size_bytes = 320/size_bytes = 288/' %S/copy-small-c0.mlir | not %tla_compile - -o %t 2>&1 | %filecheck %s --check-prefix=SHORT
+// RUN: sed 's/constant 64000/constant 64512/' %S/copy-small-c0.mlir | not %tla_compile - -o %t 2>&1 | %filecheck %s --check-prefix=RANGE
+// RUN: sed 's/constant 8 : index/constant 1 : index/' %S/copy-small-c0.mlir | not %tla_compile - -o %t 2>&1 | %filecheck %s --check-prefix=ALIGN
+// RUN: sed 's/%b, %x : !rowB, !packedRows/%b, %y : !rowB, !packedCols/' %S/copy-small-c0.mlir | not %tla_compile - -o %t 2>&1 | %filecheck %s --check-prefix=ROUTE
+// RUN: sed 's/f32/i64/g' %S/copy-small-c0.mlir | not %tla_compile - -o %t 2>&1 | %filecheck %s --check-prefix=ROUTE
+// RUN: sed 's/(1,256)>/(1,128)>/' %S/copy-small-c0.mlir | not %tla_compile - -o %t 2>&1 | %filecheck %s --check-prefix=L0
+
+// WIDTH: SmallC0 requires 1 to 16384 groups of 1 to 4 whole transfer units
+// PITCH: SmallC0 requires a compact L1 layout
+// GM: SmallC0 requires a valid GM pitch
+// SHORT: SmallC0 allocation is too small
+// RANGE: SmallC0 address range exceeds the local memory capacity
+// ALIGN: SmallC0 address must be aligned to 32 bytes
+// ROUTE: unsupported SmallC0 copy route or element type
+// L0: SmallC0 requires a contiguous L0 fractal layout

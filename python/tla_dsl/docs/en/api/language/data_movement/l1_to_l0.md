@@ -33,6 +33,9 @@ Move a matrix block that is already on L1 into the Cube L0A or L0B, without a sh
 ## Constraints
 
 - The call form is `tla.copy(dst, src)`. Omit `params`, `scale`, and `cache_policy`.
+- Load the complete [SmallC0 matrix](gm_to_l1.md) into a contiguous `zN` tile in L0A or an `nZ` tile in L0B. Keep the same logical shape and dtype, use zero coordinates and reserve full 512-byte fractals at a 512-byte aligned address. The load zero-fills the padding.
+- Each L0 operand holds at most 128 fractals (64 KiB). With the full buffer available, `zNSmallC0` to L0A accepts up to 2048 groups. For `nZSmallC0` to L0A or `zNSmallC0` to L0B, the limits are 4096, 2048 and 1024 groups for 8-, 16- and 32-bit data, respectively. The padded matrix must fit in the remaining allocation after any pointer offset.
+- `nZSmallC0` can only feed L0A. Packed FP4 supports only `zNSmallC0` to L0A. The dtype rules for `tla.mmad` apply separately.
 
 ## Support table
 
@@ -40,9 +43,12 @@ Move a matrix block that is already on L1 into the Cube L0A or L0B, without a sh
 |----------|------------|----------|------------|--------|
 |`l1`|`zN`|`l0a`|`zN`|`f32`,`f16`,`bf16`,`i8`,`u32`,`f8e4m3fn`,`f8e5m2`,`hif8`|
 |`l1`|`nZ`|`l0a`|`zN`|`f32`,`f16`,`bf16`,`i8`,`u32`,`f8e4m3fn`,`f8e5m2`,`hif8`|
+|`l1`|`zNSmallC0`|`l0a`|`zN`|`f32`,`f16`,`bf16`,`i8`,`i1`,`hif8`,`i16`,`i32`,`u8`,`u16`,`u32`,`f8e4m3fn`,`f8e5m2`,`f4e2m1`,`f4e1m2`|
+|`l1`|`nZSmallC0`|`l0a`|`zN`|`f32`,`f16`,`bf16`,`i8`,`i1`,`hif8`,`i16`,`i32`,`u8`,`u16`,`u32`,`f8e4m3fn`,`f8e5m2`|
 |`l1`|`VectorLayout`|`l0a`|`VectorLayout`|`f32`,`f16`,`bf16`,`i8`,`f8e4m3fn`,`f8e5m2`,`hif8`|
 |`l1`|`zN`|`l0b`|`nZ`|`f32`,`f16`,`bf16`,`i8`,`u32`,`f8e4m3fn`,`f8e5m2`,`hif8`|
 |`l1`|`nZ`|`l0b`|`nZ`|`f32`,`f16`,`bf16`,`i8`,`u32`,`f8e4m3fn`,`f8e5m2`,`hif8`|
+|`l1`|`zNSmallC0`|`l0b`|`nZ`|`f32`,`f16`,`bf16`,`i8`,`i1`,`hif8`,`i16`,`i32`,`u8`,`u16`,`u32`,`f8e4m3fn`,`f8e5m2`|
 
 ## Example
 

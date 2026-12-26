@@ -299,6 +299,8 @@ LogicalResult TlaTensorType::verify(function_ref<InFlightDiagnostic()> emitError
     return emitError() << "tla.tensor layout shape and stride must have the same leaf count";
   if (coordLeaves.size() != originLeaves.size())
     return emitError() << "tla.tensor coord and origin must have the same leaf count";
+  if (isSmallC0Layout(layout.getLayoutTag()) && ptr.getAddrspace() != AddressSpace::l1)
+    return emitError() << "SmallC0 requires an L1 tensor";
   if (ptr.getAddrspace() == AddressSpace::rmem) {
     Type element = ptr.getPointee();
     auto integer = mlir::dyn_cast<IntegerType>(element);

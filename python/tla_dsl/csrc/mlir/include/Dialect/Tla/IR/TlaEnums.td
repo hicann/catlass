@@ -42,6 +42,9 @@ def Tla_LayoutTag_ColMajorMxScaleB : I32EnumAttrCase<"ColMajorMxScaleB", 12>;
 // specializations serve it directly. RowMajor stays two-dimensional on purpose:
 // a flat tile says so with this tag rather than overloading RowMajor's shape.
 def Tla_LayoutTag_VectorLayout : I32EnumAttrCase<"VectorLayout", 13>;
+// Compact L1 matrices padded to four transfer elements on the contiguous axis.
+def Tla_LayoutTag_zNSmallC0 : I32EnumAttrCase<"zNSmallC0", 14>;
+def Tla_LayoutTag_nZSmallC0 : I32EnumAttrCase<"nZSmallC0", 15>;
 def Tla_LayoutTagEnum : Tla_I32Enum<"LayoutTag", "Tensor layout tag for tla.tensor types.", [
   Tla_LayoutTag_Unknown,
   Tla_LayoutTag_RowMajor,
@@ -56,10 +59,13 @@ def Tla_LayoutTagEnum : Tla_I32Enum<"LayoutTag", "Tensor layout tag for tla.tens
   Tla_LayoutTag_ColMajorMxScaleA,
   Tla_LayoutTag_RowMajorMxScaleB,
   Tla_LayoutTag_ColMajorMxScaleB,
-  Tla_LayoutTag_VectorLayout]>;
+  Tla_LayoutTag_VectorLayout,
+  Tla_LayoutTag_zNSmallC0,
+  Tla_LayoutTag_nZSmallC0]>;
 def Tla_LayoutTagAttr : Tla_I32EnumAttr<"layout_tag", Tla_LayoutTagEnum> {
   let description = [{
     tla layout_tag RowMajor,ColumnMajor,zN,nZ,L0Clayout,zNUnAlign,VectorLayout for generic data types,
+    zNSmallC0,nZSmallC0 for compact L1 matrices,
     and zZMxScale,nNMxScale,RowMajorMxScaleA,ColMajorMxScaleA,RowMajorMxScaleB,ColMajorMxScaleB for mxfp4/mxfp8 scale.
   }];
 }

@@ -50,6 +50,9 @@ Table: `tla.params.CopyPadParams`
 - A runtime `padding_value` accepts an integer or `index` value, and its bits are interpreted as the source element dtype. The padding value for `i1` must be static.
 - `i64`, `u64`, and `f64` support only zero fill. A static padding value must be `0`. When a runtime value is passed, the backend always fills `0`.
 - **Prepacked `GM` tile:** A buffer already stored in fractal order can be described with a `zN` tag or a transposed `nZ` tag and copied to an L1 tile of the same layout, without rearranging the data. A GM source tag uses only aligned `zN` / `nZ`. `zNUnAlign`, which stores the M axis compactly, is for UB to L1. `zNUnAlign` on the GM side means an NC1HWC0 feature map for `tla.experimental.img2col`. Capacity on both ends must cover the padding: `zN` has `ceil(M/16) * 16` rows, and `nZ` has `ceil(M/C0) * C0` rows and `ceil(N/16) * 16` columns. The copy moves whole fractals, and the last row group is moved in full as well.
+- SmallC0 stores a short GM row or column in four transfer units in L1, filling unused units with zeros. Select `tla.arch.zNSmallC0` for a `RowMajor` source of shape `(R, D)` or `tla.arch.nZSmallC0` for a `ColumnMajor` source of shape `(D, R)`. The logical shape and dtype stay unchanged. Omitting the tag keeps the standard layout.
+- SmallC0 requires a complete static 2D matrix with zero coordinates, `1 <= R <= 16384` and unit inner stride. The static outer stride must span at least `D` elements and be less than `2**40` bytes. Each unit holds one element (`1 <= D <= 4`) or two packed FP4 elements (`D` is 2, 4, 6 or 8 and the outer stride is even). A Bool unit occupies one byte. Align the L1 address to 32 bytes and round the storage for `4 * R` units up to a multiple of 32 bytes.
+- A direct `ColumnMajor` kernel argument requires compact strides `(1, D)`. For padded columns, use `tla.make_tensor` inside the kernel to construct a GM view with the actual strides, for example shape `(3, 17)` and strides `(1, 6)`.
 
 ## Support table
 
@@ -59,6 +62,8 @@ Table: matrix and vector copy
 |----------|------------|----------|------------|--------|
 |`gm`|`RowMajor`|`l1`|`zN`|`f32`,`f16`,`bf16`,`i8`,`i1`,`hif8`,`i16`,`i32`,`u8`,`u16`,`u32`,`f8e4m3fn`,`f8e5m2`,`f4e2m1`,`f4e1m2`|
 |`gm`|`ColumnMajor`|`l1`|`nZ`|`f32`,`f16`,`bf16`,`i8`,`i1`,`hif8`,`i16`,`i32`,`u8`,`u16`,`u32`,`f8e4m3fn`,`f8e5m2`,`f4e2m1`,`f4e1m2`|
+|`gm`|`RowMajor`|`l1`|`zNSmallC0`|`f32`,`f16`,`bf16`,`i8`,`i1`,`hif8`,`i16`,`i32`,`u8`,`u16`,`u32`,`f8e4m3fn`,`f8e5m2`,`f4e2m1`,`f4e1m2`|
+|`gm`|`ColumnMajor`|`l1`|`nZSmallC0`|`f32`,`f16`,`bf16`,`i8`,`i1`,`hif8`,`i16`,`i32`,`u8`,`u16`,`u32`,`f8e4m3fn`,`f8e5m2`,`f4e2m1`,`f4e1m2`|
 |`gm`|`zN`|`l1`|`zN`|`f32`,`f16`,`bf16`,`i8`,`i16`,`i32`,`u8`,`u16`,`u32`,`i1`,`hif8`,`f8e4m3fn`,`f8e5m2`,`f4e2m1`,`f4e1m2`|
 |`gm`|`nZ`|`l1`|`nZ`|`f32`,`f16`,`bf16`,`i8`,`i16`,`i32`,`u8`,`u16`,`u32`,`i1`,`hif8`,`f8e4m3fn`,`f8e5m2`,`f4e2m1`,`f4e1m2`|
 |`gm`|`zNUnAlign`|`l1`|`zNUnAlign`|`f16`,`bf16`,`f32`,`i32`,`u32`,`i8`,`u8`,`hif8`,`f8e4m3fn`,`f8e5m2`|
@@ -71,6 +76,25 @@ Table: one-dimensional vector, left and right padding
 |`gm`|`VectorLayout`|`l1`|`VectorLayout`|`f32`,`f16`,`bf16`,`i32`,`u32`,`i16`,`u16`,`i8`,`u8`,`i1`,`i64`,`u64`,`f64`,`hif8`|
 
 ## Example
+
+For a contiguous Float16 GM tensor `x`, the static `(17, 3)` row-major view occupies `17 * 4 * 2 = 136` bytes in SmallC0. Allocate 160 bytes (80 elements) in L1. The [L0A load](l1_to_l0.md) requires two full fractals.
+
+```python
+ready = tla.flag("ready", tla.pipes.MTE2, tla.pipes.MTE1)
+l1_ptr = tla.allocate(80, tla.Float16, tla.AddressSpace.l1, 32)
+a_ptr = tla.allocate(512, tla.Float16, tla.AddressSpace.l0a, 512)
+with tla.cube():
+    src = tla.make_tensor(
+        x.ptr,
+        tla.make_layout(tla.make_shape(17, 3), tla.make_stride(3, 1), layoutTag=tla.arch.RowMajor),
+    )
+    compact = tla.make_tensor_like(l1_ptr, src, layoutTag=tla.arch.zNSmallC0)
+    tla.copy(compact, src)
+    tla.set_flag(ready)
+    tla.wait_flag(ready)
+    a = tla.make_tensor_like(a_ptr, compact, layoutTag=tla.arch.zN)
+    tla.copy(a, compact)
+```
 
 A 16 by 32 Float16 matrix. The row-major GM tile has row stride 32 and the L1 destination is `zN`. The column-major GM tile has column stride 1 and row stride 16, and the L1 destination is `nZ`. A matrix copy omits `params`. A name ending in `_addr` is an address received by the kernel.
 

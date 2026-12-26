@@ -89,15 +89,22 @@ inline bool isVectorLayout(::LayoutTag layoutTag)
     return layoutTag == ::LayoutTag::VectorLayout;
 }
 
+/// SmallC0 uses a flat descriptor. Its origin retains the unpadded matrix shape.
+inline bool isSmallC0Layout(::LayoutTag tag)
+{
+    return tag == ::LayoutTag::zNSmallC0 || tag == ::LayoutTag::nZSmallC0;
+}
+
 /// Linear layouts carry a flat (non-fractal) shape/stride pair. VectorLayout is one of
 /// them, so every linear rule -- rank-1 or rank-2 metadata, unit padding in
 /// descriptor slots 2 and 3, `layout()(coord)` addressing -- covers it too.
 ///
 /// This is the single classifier for that family; the descriptor/schema code and
-/// the dialect verifiers all ask it rather than re-listing the three tags.
+/// the dialect verifiers all ask it rather than re-listing the tags.
 inline bool isLinearLayout(::LayoutTag layoutTag)
 {
-    return layoutTag == ::LayoutTag::RowMajor || layoutTag == ::LayoutTag::ColumnMajor || isVectorLayout(layoutTag);
+    return layoutTag == ::LayoutTag::RowMajor || layoutTag == ::LayoutTag::ColumnMajor || isVectorLayout(layoutTag) ||
+           isSmallC0Layout(layoutTag);
 }
 
 inline bool isOfficialL1FillElementType(::mlir::Type type)
@@ -298,6 +305,29 @@ inline std::optional<PackedStorePredicateGeometry> getPackedStorePredicateGeomet
 inline bool isPackedFp4Type(::mlir::Type type)
 {
     return ::llvm::isa<::tla::Float4E2M1Type, ::tla::Float4E1M2Type>(type);
+}
+
+/// Keep verification and BC symbol selection on the same set of registered routes.
+inline bool isSupportedSmallC0Copy(
+    ::AddressSpace src, ::LayoutTag from, ::AddressSpace dst, ::LayoutTag to, ::mlir::Type elem)
+{
+    auto integer = ::llvm::dyn_cast<::mlir::IntegerType>(elem);
+    bool supportedInt = integer && !integer.isSigned() &&
+                        (integer.getWidth() == 8 || integer.getWidth() == 16 || integer.getWidth() == 32);
+    if (!supportedInt && !elem.isSignlessInteger(1) && !elem.isF16() && !elem.isF32() && !elem.isBF16() &&
+        !elem.isFloat8E4M3FN() && !elem.isFloat8E5M2() && !::llvm::isa<::tla::HiFloat8Type>(elem) &&
+        !isPackedFp4Type(elem))
+        return false;
+    if (src == ::AddressSpace::gm && dst == ::AddressSpace::l1)
+        return (from == ::LayoutTag::RowMajor && to == ::LayoutTag::zNSmallC0) ||
+               (from == ::LayoutTag::ColumnMajor && to == ::LayoutTag::nZSmallC0);
+    if (src != ::AddressSpace::l1)
+        return false;
+    // Byte-wise transposition cannot repack FP4 nibbles. L0B always transposes.
+    if (dst == ::AddressSpace::l0a && to == ::LayoutTag::zN)
+        return from == ::LayoutTag::zNSmallC0 || (from == ::LayoutTag::nZSmallC0 && !isPackedFp4Type(elem));
+    return dst == ::AddressSpace::l0b && to == ::LayoutTag::nZ && from == ::LayoutTag::zNSmallC0 &&
+           !isPackedFp4Type(elem);
 }
 
 /// True for an element format this dialect defines itself because MLIR has no

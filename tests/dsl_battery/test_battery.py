@@ -2010,6 +2010,7 @@ def _cases(device: int) -> Iterator[tuple[str, list[list[str]]]]:
         "fp4-l1-l0-unscaled",
         [["end_to_end/fp4_l1_to_l0_copy.py", *dev]],
     )
+    yield "small-c0-copy", [["end_to_end/small_c0_copy.py", *dev]]
     for target in ("ub", "bias"):
         yield (
             f"l1-{target}-block-copy",

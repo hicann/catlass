@@ -564,6 +564,7 @@ Constraints:
 - Must be called inside a `@tla.kernel`-decorated kernel function.
 - The reference tile must provide usable structured tensor metadata.
 - Element type comes from `ptr`'s `!tla.ptr` pointee; only on-chip destination pointers are accepted.
+- For a static 2D GM matrix, select `tla.arch.zNSmallC0` for `RowMajor` or `tla.arch.nZSmallC0` for `ColumnMajor` to pack each L1 row or column into four transfer units. Each unit holds one element or two packed FP4 elements.
 
 Example:
 
