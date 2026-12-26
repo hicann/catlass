@@ -1899,7 +1899,11 @@ public:
     template <class Element>
     CATLASS_HOST_DEVICE constexpr static Weight4BitnZ MakeLayout(Index orgRows, Index orgCols)
     {
-        constexpr uint32_t ELE_NUM_PER_C0 = 16;
+        // Keep C0 = 32 rows for 4-bit weights, consistent with TagToLayout<float4_e2m1x2_t, Weight4BitnZ>
+        // (include/catlass/detail/tag_to_layout.hpp) and tla::MakeLayout<Element, Weight4BitnZ>
+        // (include/tla/layout.hpp). A 16-row C0 makes different (row, col) coordinates collide on the
+        // same offset once orgCols > 16.
+        constexpr uint32_t ELE_NUM_PER_C0 = 32;
         constexpr uint32_t ELE_NUM_PER_FRACTAL = 512;
         Index rowsRound = RoundUp<ELE_NUM_PER_C0>(orgRows);
         Index colsRound = RoundUp<C0_NUM_PER_FRACTAL>(orgCols);

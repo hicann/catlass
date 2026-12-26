@@ -10,6 +10,8 @@
 
 #include <gtest/gtest.h>
 
+#include <set>
+
 #include "catlass/layout/matrix.hpp"
 
 using namespace Catlass;
@@ -100,5 +102,43 @@ TEST(MatrixLayoutTest, SpecializedLayouts)
     EXPECT_EQ(filter.shape(0), 5u);
     EXPECT_EQ(filter.shape(2), 4u);
     EXPECT_EQ(filter.GetOffset(Conv3dFracZ3dCoord(2, 1)), 2 * filter.stride(3) + filter.stride(1));
+}
+
+TEST(MatrixLayoutTest, Weight4BitnZMakeLayoutUsesC0Of32)
+{
+    // Weight4BitnZ::MakeLayout must use the same 32-row C0 as TagToLayout/tla::MakeLayout,
+    // so that distinct (row, col) coordinates never alias on the same offset.
+    // MakeLayout ignores Element: C0 counts 4-bit elements (two per float4_e2m1x2_t) and only the
+    // geometry is derived, so uint8_t is used here as the packed storage unit; the production
+    // instantiation (examples/74 uses MakeLayout<float4_e2m1x2_t>(k, n)) shares the same C0=32
+    // geometry defined in tag_to_layout.hpp / tla::MakeLayout.
+    auto weight = Weight4BitnZ::MakeLayout<uint8_t>(64, 32);
+    EXPECT_EQ(weight.shape(0), 32u);
+    EXPECT_EQ(weight.shape(2), 16u);
+    EXPECT_EQ(weight.stride(0), 1);
+    EXPECT_EQ(weight.stride(2), 32);
+    EXPECT_EQ(weight.stride(3), 512);
+    EXPECT_EQ(weight.GetOffset(MatrixCoord(uint32_t(0), uint32_t(16))), 512);
+    EXPECT_EQ(weight.GetOffset(MatrixCoord(uint32_t(16), uint32_t(0))), 16);
+    EXPECT_EQ(weight.Capacity(), 2048);
+
+    std::set<Weight4BitnZ::LongIndex> offsets;
+    for (uint32_t i = 0; i < 64; ++i) {
+        for (uint32_t j = 0; j < 32; ++j) {
+            offsets.insert(weight.GetOffset(MatrixCoord(i, j)));
+        }
+    }
+    EXPECT_EQ(offsets.size(), 64u * 32u);
+
+    // Rows that are not multiples of 32 keep a bijective mapping, with capacity padded to 32 rows.
+    auto tall = Weight4BitnZ::MakeLayout<uint8_t>(1000, 32);
+    EXPECT_EQ(tall.Capacity(), 32768);
+    offsets.clear();
+    for (uint32_t i = 0; i < 1000; ++i) {
+        for (uint32_t j = 0; j < 32; ++j) {
+            offsets.insert(tall.GetOffset(MatrixCoord(i, j)));
+        }
+    }
+    EXPECT_EQ(offsets.size(), 1000u * 32u);
 }
 } // namespace
