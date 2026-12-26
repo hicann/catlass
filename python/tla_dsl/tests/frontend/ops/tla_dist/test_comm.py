@@ -41,10 +41,9 @@ def test_public_communication_exports():
     for name in ("Char", "arch", "kernel", "copy", "compile", "shmem_ptr", "_shmem_ptr", "from_dlpack"):
         assert name not in tla_dist.__all__
         assert not hasattr(tla_dist, name)
-    for name in ("get", "put", "submit_state"):
-        for module in (tla_dist, tla_dist.direct, tla_dist.rma):
-            assert name not in module.__all__
-            assert not hasattr(module, name)
+    for module in (tla_dist, tla_dist.collective, tla_dist.direct, tla_dist.rma):
+        assert "submit_state" not in module.__all__
+        assert not hasattr(module, "submit_state")
     assert not hasattr(tla_dist, "comm")
     assert not hasattr(tla_dist, "remote_get_gm_to_gm")
     assert not hasattr(tla_dist, "remote_store_bypass")

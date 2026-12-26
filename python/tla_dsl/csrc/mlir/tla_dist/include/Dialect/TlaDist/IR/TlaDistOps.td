@@ -168,8 +168,11 @@ class TlaDist_LinearCopy<string mnemonic, dag extra = (ins)>
   let arguments = !con((ins TlaDist_Tensor:$dst, TlaDist_Tensor:$src, I32:$count, I32:$pe), extra);
   let hasVerifier = 1;
 }
-def TlaDist_PutOp : TlaDist_LinearCopy<"put">;
-def TlaDist_GetOp : TlaDist_LinearCopy<"get">;
+class TlaDist_BlockingCopy<string mnemonic> : TlaDist_LinearCopy<mnemonic, (ins
+    I32:$qp_idx, TlaDist_Tensor:$ub_tensor, StrAttr:$transport,
+    ConfinedAttr<I32Attr, [IntMinValue<0>, IntMaxValue<7>]>:$event_id)>;
+def TlaDist_PutOp : TlaDist_BlockingCopy<"put">;
+def TlaDist_GetOp : TlaDist_BlockingCopy<"get">;
 def TlaDist_SimtPutOp : TlaDist_LinearCopy<"simt_put", (ins StrAttr:$scope)>;
 def TlaDist_SimtGetOp : TlaDist_LinearCopy<"simt_get", (ins StrAttr:$scope)>;
 def TlaDist_SimtPutNbiOp : TlaDist_LinearCopy<"simt_put_nbi", (ins Optional<I32>:$qp, StrAttr:$scope)>;

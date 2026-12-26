@@ -27,6 +27,7 @@ from ._comm import (
     _pe_operand,
     _qp_operand,
     _require_scalar_or_simt_region,
+    _require_scalar_region,
     _simt_qp_operand,
     _validate_contiguous_tensor,
     _validate_scalar_gm_tensor,
@@ -43,12 +44,14 @@ from .params import (
 
 __all__ = [
     "g",
+    "get",
     "get_block",
     "get_nbi",
     "get_nbi_block",
     "get_nbi_warp",
     "get_warp",
     "p",
+    "put",
     "put_block",
     "put_nbi",
     "put_nbi_block",
@@ -97,6 +100,8 @@ def g(src: Tensor, pe: IndexLike, *, loc: ir.Location | None = None) -> Numeric:
 def _build_simt_copy(direction, scope, nbi, dst, src, pe, params, loc):
     name = "tla_dist." + direction + ("_nbi" if nbi else "") + ("_" + scope if scope != "thread" else "")
     _require_scalar_or_simt_region(name, simt_only=True)
+    if scope == "thread" and params is not None:
+        raise TlaLoweringError(f"SIMT {name} requires params to be omitted or None")
     target, dst_dtype, dst_space, dst_count = _validate_contiguous_tensor(name, dst)
     source, src_dtype, src_space, src_count = _validate_contiguous_tensor(name, src)
     remote, local = (dst_space, src_space) if direction == "put" else (src_space, dst_space)
@@ -212,13 +217,80 @@ def get_nbi_block(
     _build_simt_copy("get", "block", True, dst, src, pe, params, loc)
 
 
+def _build_blocking_copy(direction, dst, src, pe, params, loc):
+    if _runtime._in_simt_vec_func():
+        return _build_simt_copy(direction, "thread", False, dst, src, pe, params, loc)
+    name = f"tla_dist.{direction}"
+    _require_scalar_region(name)
+    if isinstance(params, MTERemoteCopyParams):
+        transport = "mte"
+        qp = _core._const_i32(0, loc=loc)
+        if params.compact is not False:
+            raise TlaLoweringError(f"{name} does not support compact copies")
+    elif isinstance(params, (UDMARemoteCopyParams, RDMARemoteCopyParams)):
+        transport = "udma" if isinstance(params, UDMARemoteCopyParams) else "rdma"
+        qp = _qp_operand(name, params.qp_idx, loc)
+        if isinstance(params, UDMARemoteCopyParams) and params.action is not Action.IMMEDIATE:
+            raise TlaLoweringError(f"{name} requires Action.IMMEDIATE for blocking copies")
+    else:
+        raise TlaLoweringError(f"{name} requires MTERemoteCopyParams, UDMARemoteCopyParams or RDMARemoteCopyParams")
+    if params.atomic_mode != AtomicMode.NONE:
+        raise TlaLoweringError(f"{name} does not support atomic copies")
+
+    dst_value, dst_dtype, dst_space, dst_count = _validate_contiguous_tensor(name, dst)
+    src_value, src_dtype, src_space, src_count = _validate_contiguous_tensor(name, src)
+    if (src_space, dst_space) != ("gm", "gm"):
+        raise TlaLoweringError(f"{name} requires GM to GM copies")
+    if src_dtype != dst_dtype:
+        raise TlaLoweringError(f"{name} requires identical src/dst dtypes")
+    count = min(src_count, dst_count)
+    if not 0 < count <= 0xFFFFFFFF:
+        raise TlaLoweringError(f"{name} requires a positive uint32 element count")
+    workspace, event = _workspace_and_event(
+        name, params.ub_workspace, params.event_id, dtype=src_dtype.dtype if transport == "mte" else None
+    )
+    operands = [dst_value, src_value, _core._const_i32(count, loc=loc), _pe_operand(name, pe, loc), qp, workspace]
+    attrs = {"transport": ir.StringAttr.get(transport), "event_id": event}
+    _create_dist_op(name, operands=operands, attributes=attrs, loc=loc)
+
+
+@dsl_user_op
+def get(
+    dst: Tensor, src: Tensor, pe: IndexLike, params: RemoteCopyParams | None = None, *, loc: ir.Location | None = None
+) -> None:
+    """Read from symmetric GM on pe and wait for completion.
+
+    Copy the smaller element count of two contiguous views with matching dtypes.
+    In a SIMT thread, omit params and use a local GM or UB destination.
+    In the scalar body of tla.vector(), use local GM and pass params with a
+    32-byte aligned ub_workspace and event_id (0..7). MTE needs at least
+    128 bytes of the same dtype, UDMA 256 bytes and RDMA 128 bytes. UDMA requires
+    Action.IMMEDIATE. Serialize submissions to the same queue. Successive
+    blocking copies can reuse the workspace and event. On the same pipe pair,
+    use a separate event ID for get_nbi, put_nbi and quiet. An explicit
+    flag's event ID can be reused after its matching wait_flag.
+    """
+    _build_blocking_copy("get", dst, src, pe, params, loc)
+
+
+@dsl_user_op
+def put(
+    dst: Tensor, src: Tensor, pe: IndexLike, params: RemoteCopyParams | None = None, *, loc: ir.Location | None = None
+) -> None:
+    """Write to symmetric GM on pe and wait for completion.
+
+    In a SIMT thread, omit params and use a local GM or UB source.
+    In the scalar body of tla.vector(), use local GM and pass params as for get.
+    Coordinate with pe before it consumes the data.
+    """
+    _build_blocking_copy("put", dst, src, pe, params, loc)
+
+
 def _build_nbi(direction, dst, src, pe, params, loc):
     name = f"tla_dist.{direction}_nbi"
     _core._require_frontend_state(name)
     if _runtime._in_simt_vec_func():
-        if params is not None:
-            raise TlaLoweringError(f"SIMT {direction}_nbi requires params to be omitted or None")
-        return _build_simt_copy(direction, "thread", True, dst, src, pe, None, loc)
+        return _build_simt_copy(direction, "thread", True, dst, src, pe, params, loc)
     if not _runtime._has_enclosing_region("vector") or _runtime._has_enclosing_region("vec.func"):
         raise TlaLoweringError(f"{name} requires the scalar body of tla.vector()")
     if isinstance(params, MTERemoteCopyParams):

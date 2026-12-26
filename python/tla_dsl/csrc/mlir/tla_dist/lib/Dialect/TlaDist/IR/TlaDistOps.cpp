@@ -81,6 +81,17 @@ mlir::LogicalResult verifyLinearRmaCopy(
 }
 
 template <typename Op>
+mlir::LogicalResult verifyBlockingCopy(Op op)
+{
+    auto transport = op.getTransport();
+    if (transport != "mte" && transport != "udma" && transport != "rdma")
+        return op.emitOpError("expected mte, udma or rdma transport");
+    if (op.getUbTensor().getType().getPtr().getAddrspace() != ::AddressSpace::ub)
+        return op.emitOpError("requires a UB workspace");
+    return verifyLinearRmaCopy(op, op.getDst().getType(), op.getSrc().getType(), false);
+}
+
+template <typename Op>
 mlir::LogicalResult verifyNbi(Op op)
 {
     auto action = op.getActionAttr();
@@ -201,12 +212,12 @@ mlir::LogicalResult tla_dist::GOp::verify()
 
 mlir::LogicalResult tla_dist::PutOp::verify()
 {
-    return verifyLinearRmaCopy(*this, getDst().getType(), getSrc().getType(), false);
+    return verifyBlockingCopy(*this);
 }
 
 mlir::LogicalResult tla_dist::GetOp::verify()
 {
-    return verifyLinearRmaCopy(*this, getSrc().getType(), getDst().getType(), false);
+    return verifyBlockingCopy(*this);
 }
 
 mlir::LogicalResult tla_dist::SubmitStateOp::verify()

@@ -33,9 +33,8 @@ def view(n, dtype=tla.Int32, space=tla.AddressSpace.gm, stride=1):
 
 
 @pytest.mark.parametrize("direction", ["put", "get"])
-@pytest.mark.parametrize(
-    "scope,nbi", [("thread", True), ("warp", False), ("warp", True), ("block", False), ("block", True)]
-)
+@pytest.mark.parametrize("scope", ["thread", "warp", "block"])
+@pytest.mark.parametrize("nbi", [False, True])
 def test_mte_copy(scope, direction, nbi, compile_ir):
     name = direction + ("_nbi" if nbi else "") + ("" if scope == "thread" else "_" + scope)
     op = getattr(tla_dist, name)
@@ -150,17 +149,26 @@ def test_invalid_udma_qp(scope, operation, qp_idx):
 
 
 @pytest.mark.parametrize("direction", ["put", "get"])
-def test_thread_explicit_none_is_mte(direction, compile_ir):
-    name = direction + "_nbi"
+@pytest.mark.parametrize("nbi", [False, True])
+@pytest.mark.parametrize("space", ["gm", "ub"])
+def test_thread_explicit_none_is_mte(direction, nbi, space, compile_ir):
+    name = direction + ("_nbi" if nbi else "")
     op = getattr(tla_dist, name)
 
     @tla.kernel
     def kernel(dst: tla.Tensor, src: tla.Tensor):
         with tla.vector():
+            if tla.const_expr(space == "ub"):
+                ptr = tla.allocate(7, tla.Int32, tla.AddressSpace.ub, 32)
+                local = tla.make_tensor_like(ptr, src, tla.arch.RowMajor)
+                if tla.const_expr(direction == "put"):
+                    src = local
+                else:
+                    dst = local
             with tla.vec.func(mode="simt", thread_block_dim=32):
                 op(dst, src, 1, None)
 
-    assert f"call @dist_simt_{name}_gm_int32" in compile_ir(kernel.dump_mlir(type_args=(view(7), view(7))))
+    assert f"call @dist_simt_{name}_{space}_int32" in compile_ir(kernel.dump_mlir(type_args=(view(7), view(7))))
 
 
 @pytest.mark.parametrize("scope", ["warp", "block"])
@@ -175,6 +183,9 @@ def test_grouped_nbi_requires_params(direction, scope):
 @pytest.mark.parametrize(
     "name,kind,diagnostic",
     [
+        ("", "mte", "requires params to be omitted or None"),
+        ("", "udma", "requires params to be omitted or None"),
+        ("", "rdma", "requires params to be omitted or None"),
         ("_nbi", "mte", "requires params to be omitted or None"),
         ("_nbi", "udma", "requires params to be omitted or None"),
         ("_nbi", "rdma", "requires params to be omitted or None"),

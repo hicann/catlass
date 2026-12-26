@@ -175,6 +175,65 @@ CATLASS_DEVICE void shmemRemotePutUbToGm(
     }
 }
 
+enum class CopyOp
+{
+    put,
+    get
+};
+
+enum class CopyTransport : uint32_t
+{
+    mte = ACLSHMEM_TRANSPORT_MTE,
+    udma = ACLSHMEM_TRANSPORT_UDMA,
+    rdma = ACLSHMEM_TRANSPORT_ROCE
+};
+
+// Complete each transfer on the caller's transport and queue before reusing the workspace.
+template <CopyOp Op, CopyTransport Transport>
+CATLASS_DEVICE void blockingCopy(
+    __gm__ uint8_t* dst, __gm__ uint8_t* src, uint32_t bytes, int32_t pe, uint32_t qp, __ubuf__ uint8_t* ub,
+    uint32_t ubBytes, int32_t event)
+{
+    auto* state = aclshmemi_get_state();
+    if (!state || pe < 0 || pe >= state->npes || (Transport != CopyTransport::mte && pe == state->mype) ||
+        !(state->topo_list[pe] & static_cast<uint32_t>(Transport))) {
+        aclshmemi_kernel_abort("Invalid or unreachable PE for blocking copy\n");
+        return;
+    }
+    if constexpr (Transport == CopyTransport::mte) {
+        if constexpr (Op == CopyOp::get)
+            aclshmemx_mte_get_nbi(dst, src, ub, ubBytes, bytes, pe, event);
+        else
+            aclshmemx_mte_put_nbi(dst, src, ub, ubBytes, bytes, pe, event);
+        aclshmemx_mte_quiet();
+    } else if constexpr (Transport == CopyTransport::udma) {
+        auto* info = aclshmemi_udma_qp_info_fetch();
+        if (bytes < 2 || bytes > 256U * 1024 * 1024 || !info || !info->direct.sq_ptr || qp >= info->qp_num) {
+            aclshmemi_kernel_abort("Invalid blocking copy UDMA size or QP\n");
+            return;
+        }
+        if constexpr (Op == CopyOp::get)
+            aclshmemx_udma_qp_get_nbi(dst, src, ub, bytes, pe, qp, event);
+        else
+            aclshmemx_udma_qp_put_nbi(dst, src, ub, bytes, pe, qp, event);
+        aclshmemx_udma_qp_quiet(pe, qp);
+    }
+#if TLA_DIST_ENABLE_RDMA
+    else if constexpr (Transport == CopyTransport::rdma) {
+        auto* info = aclshmemi_qp_info_fetch();
+        if (!info || !info->sq_ptr || qp >= info->qp_num) {
+            aclshmemi_kernel_abort("Invalid blocking copy RDMA QP\n");
+            return;
+        }
+        if constexpr (Op == CopyOp::get)
+            aclshmemx_roce_qp_get_nbi(dst, src, ub, bytes, pe, qp, event);
+        else
+            aclshmemx_roce_qp_put_nbi(dst, src, ub, bytes, pe, qp, event);
+        aclshmemx_roce_qp_quiet(pe, qp, ub, event);
+    }
+#endif
+}
+
 // Preserve the full FP64 payload without requiring device floating-point arithmetic.
 using float64_bits_t = uint64_t;
 
@@ -295,7 +354,6 @@ static_assert(ACLSHMEM_UDMA_DATA_MOVER_WQE_SIZE == 64);
 
 #endif
 
-// The public blocking wrappers use the transport and scratch configured in SHMEM state.
 #define DEFINE_SCALAR(NAME, TYPE)                                                                    \
     [aicore] __attribute__((always_inline)) void dist_p_##NAME(uint64_t dst, TYPE value, int32_t pe) \
     {                                                                                                \
@@ -305,24 +363,33 @@ static_assert(ACLSHMEM_UDMA_DATA_MOVER_WQE_SIZE == 64);
     {                                                                                                \
         return aclshmem_##NAME##_g(reinterpret_cast<__gm__ TYPE*>(src), pe);                         \
     }
-#define DEFINE_COPY(OP, NAME, TYPE)                                                                                  \
-    [aicore] __attribute__((always_inline)) void dist_##OP##_gm_##NAME(                                              \
-        uint64_t dst, uint64_t src, uint32_t count, int32_t pe)                                                      \
-    {                                                                                                                \
-        aclshmem_##NAME##_##OP(reinterpret_cast<__gm__ TYPE*>(dst), reinterpret_cast<__gm__ TYPE*>(src), count, pe); \
-    }
-#define DEFINE_TYPE(NAME, TYPE) DEFINE_SCALAR(NAME, TYPE) DEFINE_COPY(put, NAME, TYPE) DEFINE_COPY(get, NAME, TYPE)
-DEFINE_TYPE(int8, int8_t)
-DEFINE_TYPE(int16, int16_t)
-DEFINE_TYPE(int32, int32_t)
-DEFINE_TYPE(int64, int64_t)
-DEFINE_TYPE(half, half)
-DEFINE_TYPE(float, float)
-DEFINE_TYPE(bfloat16, bfloat16_t)
-
-#undef DEFINE_TYPE
-#undef DEFINE_COPY
+DEFINE_SCALAR(int8, int8_t)
+DEFINE_SCALAR(int16, int16_t)
+DEFINE_SCALAR(int32, int32_t)
+DEFINE_SCALAR(int64, int64_t)
+DEFINE_SCALAR(half, half)
+DEFINE_SCALAR(float, float)
+DEFINE_SCALAR(bfloat16, bfloat16_t)
 #undef DEFINE_SCALAR
+
+#define REGISTER_BLOCKING_COPY(Transport, Op)                                                               \
+    [aicore] __attribute__((always_inline)) void dist_##Transport##_##Op(                                   \
+        uint64_t dst, uint64_t src, uint32_t bytes, int32_t pe, uint32_t qp, uint64_t ub, uint32_t ubBytes, \
+        int32_t event)                                                                                      \
+    {                                                                                                       \
+        blockingCopy<CopyOp::Op, CopyTransport::Transport>(                                                 \
+            reinterpret_cast<__gm__ uint8_t*>(dst), reinterpret_cast<__gm__ uint8_t*>(src), bytes, pe, qp,  \
+            reinterpret_cast<__ubuf__ uint8_t*>(ub), ubBytes, event);                                       \
+    }
+REGISTER_BLOCKING_COPY(mte, put)
+REGISTER_BLOCKING_COPY(mte, get)
+REGISTER_BLOCKING_COPY(udma, put)
+REGISTER_BLOCKING_COPY(udma, get)
+#if TLA_DIST_ENABLE_RDMA
+REGISTER_BLOCKING_COPY(rdma, put)
+REGISTER_BLOCKING_COPY(rdma, get)
+#endif
+#undef REGISTER_BLOCKING_COPY
 
 // SIMT scalar, thread, warp and block operations.
 #define SIMT_FN __simt_callee__ __attribute__((always_inline))

@@ -30,6 +30,7 @@
 #include "mlir/Transforms/DialectConversion.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/ADT/SetVector.h"
@@ -40,6 +41,7 @@
 #include <string>
 #include <type_traits>
 #include <optional>
+#include <utility>
 
 using namespace mlir;
 
@@ -513,11 +515,57 @@ public:
 };
 
 template <typename Op>
+LogicalResult lowerBlockingCopy(Op op, PatternRewriter& rw, Type type)
+{
+    StringRef transport = op.getTransport();
+    if (transport == "rdma" && !rdmaEnabled(op))
+        return op.emitOpError("RDMA is not enabled for this module");
+    llvm::APInt count;
+    if (!matchPattern(op.getCount(), m_ConstantInt(&count)))
+        return op.emitOpError("requires a static element count");
+    uint64_t bytes = count.getZExtValue() * (type.getIntOrFloatBitWidth() / 8);
+    if (!bytes || bytes > UINT32_MAX || (transport == "udma" && (bytes < 2 || bytes > 256ULL * 1024 * 1024)))
+        return op.emitOpError("transfer byte count exceeds the transport limits");
+
+    auto tile = op.getUbTensor().template getDefiningOp<::tla::TensorDescOp>();
+    if (!tile)
+        return op.emitOpError("expected UB tensor descriptor");
+    auto ub = ::tla::descriptorFromTensorDescOp(tile);
+    if (failed(ub) || !ub->batch.empty() || !ub->elementType.isIntOrFloat())
+        return op.emitOpError("requires a rank-2 UB workspace");
+    // MTE reuses the full workspace in chunks. Network copies use only the control area.
+    int64_t scratchBytes = transport == "udma" ? 256 : ACLSHMEM_RDMA_MTE_STAGING_UB_SIZE;
+    if (transport == "mte") {
+        int64_t rows = constant(ub->originShape[0]), cols = constant(ub->originShape[1]);
+        int64_t elementBytes = ub->elementType.getIntOrFloatBitWidth() / 8;
+        if (rows <= 0 || cols <= 0 || !elementBytes || rows > INT32_MAX / elementBytes / cols)
+            return op.emitOpError("requires a static MTE workspace size");
+        scratchBytes = rows * cols * elementBytes;
+        if (scratchBytes < 128 || scratchBytes % 32)
+            return op.emitOpError("MTE workspace requires at least 128 bytes in whole 32-byte blocks");
+    }
+    auto address = controlBufferAddress(op, *ub, scratchBytes, rw);
+    if (failed(address))
+        return failure();
+    auto i32 = [&](int64_t value) { return rw.create<arith::ConstantIntOp>(op.getLoc(), value, 32); };
+    SmallVector<Value> args{op.getDst(),   op.getSrc(), i32(bytes),        op.getPe(),
+                            op.getQpIdx(), *address,    i32(scratchBytes), i32(op.getEventId())};
+    std::string name = "dist_" + transport.str() + "_" + op->getName().stripDialect().str();
+    return replaceWithRmaCall(op, rw, name, args, false);
+}
+
+template <typename Op>
 class LowerLinearRmaCopyPattern final : public OpRewritePattern<Op> {
 public:
     using OpRewritePattern<Op>::OpRewritePattern;
     LogicalResult matchAndRewrite(Op op, PatternRewriter& rw) const override
     {
+        auto srcInfo = ::tla::decodeTensorTypeInfo(op.getSrc().getType());
+        auto dstInfo = ::tla::decodeTensorTypeInfo(op.getDst().getType());
+        if (failed(srcInfo) || failed(dstInfo))
+            return rw.notifyMatchFailure(op, "cannot decode linear RMA tensor types");
+        if constexpr (std::is_same_v<Op, PutOp> || std::is_same_v<Op, GetOp>)
+            return lowerBlockingCopy(op, rw, srcInfo->elementType);
         StringRef mnemonic = op->getName().stripDialect();
         bool simt = mnemonic.consume_front("simt_");
         std::string name = simt ? "dist_simt_" : "dist_";
@@ -525,10 +573,6 @@ public:
         StringRef scope = "thread";
         if constexpr (!std::is_same_v<Op, PutOp> && !std::is_same_v<Op, GetOp>)
             scope = op.getScope();
-        auto srcInfo = ::tla::decodeTensorTypeInfo(op.getSrc().getType());
-        auto dstInfo = ::tla::decodeTensorTypeInfo(op.getDst().getType());
-        if (failed(srcInfo) || failed(dstInfo))
-            return rw.notifyMatchFailure(op, "cannot decode linear RMA tensor types");
         bool udma = false;
         if constexpr (std::is_same_v<Op, SimtPutNbiOp> || std::is_same_v<Op, SimtGetNbiOp>) {
             udma = static_cast<bool>(op.getQp());
@@ -848,19 +892,27 @@ public:
             }
             reservations.insert(entries.begin(), entries.end());
         }
+        llvm::SmallDenseSet<Attribute> asyncEvents;
+        SmallVector<std::pair<Operation*, ArrayAttr>> blockingEvents;
         module.walk([&](Operation* op) {
-            bool blocking = isa<SignalOp, SyncOp, SyncAllOp, BarrierOp, BarrierAllOp>(op);
-            bool copy = isa<GetNbiOp, PutNbiOp>(op);
-            if (!blocking && !copy && !isa<QuietOp>(op))
+            bool signalOrCollective = isa<SignalOp, SyncOp, SyncAllOp, BarrierOp, BarrierAllOp>(op);
+            bool blockingCopy = isa<GetOp, PutOp>(op);
+            bool copy = blockingCopy || isa<GetNbiOp, PutNbiOp>(op);
+            if (!signalOrCollective && !copy && !isa<QuietOp>(op))
                 return;
             IntegerAttr eventId = op->getAttrOfType<IntegerAttr>("event_id");
             if (!eventId)
                 return;
             auto reserve = [&](::Pipe src, ::Pipe dst) {
-                reservations.insert(builder.getArrayAttr(
-                    {::tla::PipeAttr::get(&getContext(), src), ::tla::PipeAttr::get(&getContext(), dst), eventId}));
+                auto event = builder.getArrayAttr(
+                    {::tla::PipeAttr::get(&getContext(), src), ::tla::PipeAttr::get(&getContext(), dst), eventId});
+                reservations.insert(event);
+                if (blockingCopy)
+                    blockingEvents.emplace_back(op, event);
+                else if (!signalOrCollective)
+                    asyncEvents.insert(event);
             };
-            if (blocking) {
+            if (signalOrCollective) {
                 // Direct ADD uses only S -> MTE3. SET and auto collectives may use RoCE.
                 if (auto signal = dyn_cast<SignalOp>(op)) {
                     int64_t action = constant(signal.getOp());
@@ -872,9 +924,12 @@ public:
                 if (!rdmaEnabled(op))
                     return;
             }
-            StringRef transport = blocking ? "rdma" : op->getAttrOfType<StringAttr>("transport").getValue();
+            StringRef transport = signalOrCollective ? "rdma" : op->getAttrOfType<StringAttr>("transport").getValue();
             if (copy && transport == "mte") {
                 reserve(::Pipe::mte2, ::Pipe::mte3);
+                // Blocking MTE waits for the store before refilling the same workspace.
+                if (blockingCopy)
+                    reserve(::Pipe::mte3, ::Pipe::mte2);
             } else if (transport == "rdma" || (copy && transport == "udma")) {
                 reserve(::Pipe::scalar, ::Pipe::mte3);
                 reserve(::Pipe::mte3, ::Pipe::scalar);
@@ -882,6 +937,13 @@ public:
                     reserve(::Pipe::mte2, ::Pipe::scalar);
             }
         });
+        // Keep NBI/quiet events separate from blocking copies, independent of declaration order.
+        for (auto [op, event] : blockingEvents) {
+            if (asyncEvents.contains(event)) {
+                op->emitOpError("event_id conflicts with NBI or quiet on the same pipe pair");
+                return signalPassFailure();
+            }
+        }
         // Automatic flag allocation skips these events. Explicit IDs may be reused after a wait.
         if (!reservations.empty())
             module->setAttr(::tla::reservedPipeEventsAttr, builder.getArrayAttr(reservations.getArrayRef()));

@@ -43,14 +43,18 @@ def make_kernel(name, scope, engine):
 
 
 @tla.kernel
-def via_ub(dst: tla.Tensor, src: tla.Tensor, pe: tla.Int32):
+def via_ub(dst: tla.Tensor, src: tla.Tensor, pe: tla.Int32, nbi: tla.Constexpr[bool]):
     with tla.vector():
         if tla.arch.block_idx() == 0 and tla.arch.sub_block_idx() == 0:
             layout = tla.make_layout(tla.make_shape(1, 47), tla.make_stride(47, 1), layoutTag=tla.arch.RowMajor)
             ub = tla.make_tensor(tla.allocate(47, tla.Float32, tla.AddressSpace.ub, 32), layout)
             with tla.vec.func(mode="simt", thread_block_dim=1):
-                tla_dist.get_nbi(ub, src, pe)
-                tla_dist.put_nbi(dst, ub, pe)
+                if tla.const_expr(nbi):
+                    tla_dist.get_nbi(ub, src, pe)
+                    tla_dist.put_nbi(dst, ub, pe)
+                else:
+                    tla_dist.get(ub, src, pe)
+                    tla_dist.put(dst, ub, pe)
 
 
 @tla.kernel
@@ -97,7 +101,7 @@ def multi_queue_get(dst: tla.Tensor, src: tla.Tensor, pe: tla.Int32):
 def run_extra(runtime, engine):
     torch = runtime.torch
     peer = 1 - runtime.rank
-    cases = ("ub", "scalar p/g", "simt p/g") if engine == "mte" else ("multi-qp cached get",)
+    cases = ("ub", "ub nbi", "scalar p/g", "simt p/g") if engine == "mte" else ("multi-qp cached get",)
     for case in cases:
         with runtime.allocations() as allocate:
             rows = 1 if engine == "mte" else 2
@@ -112,8 +116,9 @@ def run_extra(runtime, engine):
                 tla.Int32(peer),
             )
             expected = torch.full((rows, 64), -1, dtype=dtype)
-            if case == "ub":
+            if case in ("ub", "ub nbi"):
                 kernel = via_ub
+                args += (case == "ub nbi",)
                 expected[:, :47] = values + 100 * runtime.rank
             elif engine == "mte":
                 kernel = scalar_round_trip
@@ -145,7 +150,7 @@ def main():
         run_extra(runtime, engine)
         for scope in ("thread", "warp", "block") if engine == "mte" else ("warp", "block"):
             names = ("get_nbi", "put_nbi")
-            if engine == "mte" and scope != "thread":
+            if engine == "mte":
                 names += ("get", "put")
             for name in names:
                 with runtime.allocations() as allocate:
