@@ -6,7 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 
-"""Transport-specific parameters for remote copies."""
+"""Parameters for remote copies, signals and collectives."""
 
 from __future__ import annotations
 
@@ -20,6 +20,30 @@ from catlass.base_dsl.op import dsl_user_op
 from catlass.core_api import IndexLike
 from catlass.execution_lowering import TlaLoweringError
 from catlass.tla.typing import Tensor
+
+
+@dataclass
+class SignalParams:
+    """Supply a 32-byte aligned UB view and a pipeline event ID (0..7).
+
+    Reserve at least 32 bytes for direct ADD and 128 bytes for SET, which can use RDMA.
+    """
+
+    ub_workspace: Tensor
+    event_id: int
+
+
+@dataclass
+class SyncParams:
+    """Collective transport and per-AIV scratch resources.
+
+    For auto and rdma, supply a 32-byte aligned UB view of at least 128 bytes
+    and a pipeline event ID (0..7). For mte, omit both and use sync or sync_all.
+    """
+
+    transport: str = "auto"
+    ub_workspace: Tensor | None = None
+    event_id: int | None = None
 
 
 class RemoteCopyParams:
@@ -128,6 +152,8 @@ __all__ = [
     "MTERemoteCopyParams",
     "RDMARemoteCopyParams",
     "RemoteCopyParams",
+    "SignalParams",
     "SubmitState",
+    "SyncParams",
     "UDMARemoteCopyParams",
 ]

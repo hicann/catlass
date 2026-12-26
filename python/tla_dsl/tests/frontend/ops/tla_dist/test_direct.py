@@ -257,3 +257,62 @@ def test_reject_runtime_bool_operand(operation):
 
     with pytest.raises(TlaLoweringError, match="integer operand"):
         kernel.dump_mlir(type_args=(_tensor(tla.Int32), tla.Bool(True)))
+
+
+@pytest.mark.parametrize("op,code", [(tla_dist.SIGNAL_SET, 0), (tla_dist.SIGNAL_ADD, 1)])
+def test_signal_op(op, code):
+    @tla.kernel
+    def kernel(words: tla.Tensor, ub: tla.Tensor):
+        with tla.vector():
+            word = tla.tile_view(words, tla.make_shape(1, 1), tla.make_coord(0, 3))
+            params = tla_dist.params.SignalParams(ub_workspace=ub, event_id=3)
+            tla_dist.signal_op(word, 7, op, 1, params=params)
+
+    ir = kernel.dump_mlir(type_args=(_tensor(tla.Int32), _tensor(space=tla.AddressSpace.ub)))
+    _assert_constant_operand(ir, "signal_op", 1, 7, "i32")
+    _assert_constant_operand(ir, "signal_op", 2, code, "i32")
+    _assert_constant_operand(ir, "signal_op", 3, 1, "i32")
+    assert "event_id = 3 : i32" in ir
+
+
+@pytest.mark.parametrize(
+    "dtype,space,size,op,message",
+    [
+        (tla.Int32, tla.AddressSpace.gm, 2, tla_dist.SIGNAL_SET, "single-element"),
+        (tla.Int32, tla.AddressSpace.ub, 1, tla_dist.SIGNAL_ADD, "symmetric GM"),
+        (tla.UInt32, tla.AddressSpace.gm, 1, tla_dist.SIGNAL_SET, "Int32 signal word"),
+        (tla.Int32, tla.AddressSpace.gm, 1, tla_dist.CMP_EQ, "SIGNAL_SET or SIGNAL_ADD"),
+    ],
+)
+def test_signal_op_checks_word_and_operation(dtype, space, size, op, message):
+    @tla.kernel
+    def kernel(word: tla.Tensor, ub: tla.Tensor):
+        with tla.vector():
+            tla_dist.signal_op(word, 1, op, 1, params=tla_dist.params.SignalParams(ub, 0))
+
+    word = tla.make_fake_tensor(dtype, (1, size), (size, 1), addrspace=space, layout_tag=tla.arch.RowMajor)
+    with pytest.raises(TlaLoweringError, match=message):
+        kernel.dump_mlir(type_args=(word, _tensor(space=tla.AddressSpace.ub)))
+
+
+@pytest.mark.parametrize("backend", ["XSCALE", "HNS_1825"])
+def test_signal_workspace_and_event_reuse(compile_ir, backend):
+    @tla.kernel
+    def kernel(words: tla.Tensor, op: tla.Constexpr, size: tla.Constexpr[int]):
+        buf = tla.allocate(size, tla.UInt8, tla.AddressSpace.ub, 32)
+        ub = tla.make_tensor(
+            buf, tla.make_layout(tla.make_shape(1, size), tla.make_stride(size, 1), layoutTag=tla.arch.RowMajor)
+        )
+        with tla.vector():
+            flag = tla.flag("ready", tla.pipes.SCALAR, tla.pipes.MTE3, id=3)
+            tla.set_flag(flag)
+            tla.wait_flag(flag)
+            # The completed flag and signal_op can reuse event 3 on the same pipe pair.
+            word = tla.tile_view(words, tla.make_shape(1, 1), tla.make_coord(0, 3))
+            tla_dist.signal_op(word, 1, op, 1, params=tla_dist.params.SignalParams(ub, 3))
+
+    word = _tensor(tla.Int32)
+    compile_ir(kernel.dump_mlir(type_args=(word, tla_dist.SIGNAL_SET, 128)), backend=backend)
+    compile_ir(kernel.dump_mlir(type_args=(word, tla_dist.SIGNAL_ADD, 32)), backend=backend)
+    short = kernel.dump_mlir(type_args=(word, tla_dist.SIGNAL_SET, 32))
+    compile_ir(short, backend=backend, error="insufficient contiguous space")

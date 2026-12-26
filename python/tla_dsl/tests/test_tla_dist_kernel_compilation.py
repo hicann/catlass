@@ -85,16 +85,24 @@ def test_print_fusion_links_selected_templates(isolated_compile_cache, monkeypat
 
 @tla.kernel
 def _signal_exchange(words: tla.Tensor, observed: tla.Tensor, pe: tla.Int32, mixed: tla.Constexpr[bool]):
+    buf = tla.allocate(256, tla.UInt8, tla.AddressSpace.ub, 32)
+    pool = tla.make_tensor(
+        buf, tla.make_layout(tla.make_shape(2, 128), tla.make_stride(128, 1), layoutTag=tla.arch.RowMajor)
+    )
+    scratch = tla.tile_view(pool, tla.make_shape(1, 128), tla.make_coord(1, 0))
+    signal = tla_dist.params.SignalParams(scratch, 3)
+    sync = tla_dist.params.SyncParams("auto", scratch, 3)
     if tla.const_expr(mixed):
         with tla.cube():
             tla.pipe_barrier(tla.pipes.ALL)
     with tla.vector():
         if tla.arch.block_idx() == 0 and tla.arch.sub_block_idx() == 0:
             word = tla.tile_view(words, tla.make_shape(1, 1), tla.make_coord(0, 3))
-            tla_dist.p(word, 7, pe)
+            tla_dist.signal_op(word, 7, tla_dist.SIGNAL_SET, pe, params=signal)
             tla_dist.wait(word, 0)
             tla_dist.wait_op(word, tla_dist.CMP_GT, 1)
             observed[0, 0] = tla_dist.signal_wait(word, tla_dist.CMP_EQ, 7)
+        tla_dist.barrier_all(params=sync)
 
 
 @pytest.mark.parametrize("mixed", [False, True])
@@ -102,6 +110,9 @@ def test_signal_exchange_links_device_bitcode(isolated_compile_cache, mixed):
     word = tla.make_fake_tensor(tla.Int32, (1, 8), (8, 1), layout_tag=tla.arch.RowMajor)
     artifact = tla.compile(_signal_exchange, word, word, tla.Int32(0), mixed)
     assert artifact.kernel_binary_path.is_file()
+    ir = artifact.artifacts.LLVM
+    assert "call @tla_dist_signal_op(" in ir
+    assert "call @tla_dist_auto_barrier_all(" in ir
 
 
 @tla.kernel(core_ratio=tla.arch.C1V1)

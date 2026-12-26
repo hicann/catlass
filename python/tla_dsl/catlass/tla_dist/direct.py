@@ -28,9 +28,21 @@ from ._comm import (
     _require_scalar_or_simt_region,
     _require_scalar_region,
     _simt_qp_operand,
+    _validate_scalar_gm_tensor,
     _workspace_and_event,
 )
-from .params import RDMARemoteCopyParams, UDMARemoteCopyParams
+from .params import RDMARemoteCopyParams, SignalParams, UDMARemoteCopyParams
+
+
+class SignalOp(IntEnum):
+    """Update codes from ACLSHMEM's aclshmem_signal_op_type_t."""
+
+    SIGNAL_SET = 0
+    SIGNAL_ADD = 1
+
+
+SIGNAL_SET = SignalOp.SIGNAL_SET
+SIGNAL_ADD = SignalOp.SIGNAL_ADD
 
 
 class ComparisonType(IntEnum):
@@ -52,6 +64,8 @@ CMP_LT = ComparisonType.CMP_LT
 CMP_LE = ComparisonType.CMP_LE
 
 __all__ = [  # noqa: PLE0604 - enum member names are strings.
+    "SignalOp",
+    *SignalOp.__members__,
     "ComparisonType",
     *ComparisonType.__members__,
     "my_pe",
@@ -61,6 +75,7 @@ __all__ = [  # noqa: PLE0604 - enum member names are strings.
     "quiet",
     "quiet_block",
     "quiet_warp",
+    "signal_op",
     "signal_wait",
     "wait",
     "wait_op",
@@ -157,6 +172,43 @@ def quiet_block(pe: IndexLike, params: UDMARemoteCopyParams, *, loc: ir.Location
     then all threads synchronize at a block barrier before returning.
     """
     _build_simt_quiet("block", pe, params, loc)
+
+
+@dsl_user_op
+def signal_op(
+    signal_var: Tensor,
+    signal_val: IndexLike,
+    signal_op: SignalOp,
+    pe: IndexLike,
+    *,
+    params: SignalParams,
+    loc: ir.Location | None = None,
+) -> None:
+    """Set or atomically add to a single symmetric GM Int32 word on pe.
+
+    ADD requires a direct link with remote atomic support. SET also supports
+    RDMA. Complete any preceding payload transfers before signaling readiness.
+    """
+    name = "tla_dist.signal_op"
+    _require_scalar_region(name)
+    word, dtype = _validate_scalar_gm_tensor(name, signal_var)
+    if dtype is not Int32:
+        raise TlaLoweringError(f"{name} requires an Int32 signal word")
+    signal_op = _core._resolve_bound_value(signal_op)
+    if not isinstance(signal_op, SignalOp):
+        raise TlaLoweringError(f"{name} requires SIGNAL_SET or SIGNAL_ADD")
+    if not isinstance(params, SignalParams):
+        raise TlaLoweringError(f"{name} requires SignalParams")
+    workspace, event = _workspace_and_event(name, params.ub_workspace, params.event_id)
+    ptr = _core._emit_tensor_ptr_with_coord(word, loc=loc)
+    value = _as_integer_value(name, signal_val, loc=loc)
+    code = _core._const_i32(signal_op.value, loc=loc)
+    _create_dist_op(
+        name,
+        operands=[ptr.value, value, code, _pe_operand(name, pe, loc), workspace],
+        attributes={"event_id": event},
+        loc=loc,
+    )
 
 
 def _comparison_code(signal_op, loc):

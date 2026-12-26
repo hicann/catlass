@@ -65,6 +65,8 @@ class TlaDist_CreditQuery<string mnemonic>
 def TlaDist_HasCreditOp : TlaDist_CreditQuery<"has_credit">;
 def TlaDist_SimtHasCreditOp : TlaDist_CreditQuery<"simt_has_credit">;
 
+def TlaDist_EventId : ConfinedAttr<I32Attr, [IntMinValue<0>, IntMaxValue<7>]>;
+
 class TlaDist_NbiOp<string mnemonic>
     : TlaDist_Op<mnemonic, [MemoryEffects<[MemRead, MemWrite]>]> {
   let hasVerifier = 1;
@@ -73,7 +75,7 @@ class TlaDist_NbiOp<string mnemonic>
                        OptionalAttr<StrAttr>:$action,
                        OptionalAttr<I32Attr>:$order,
                        OptionalAttr<UnitAttr>:$fence,
-                       OptionalAttr<ConfinedAttr<I32Attr, [IntMinValue<0>, IntMaxValue<7>]>>:$event_id,
+                       OptionalAttr<TlaDist_EventId>:$event_id,
                        StrAttr:$transport,
                        OptionalAttr<UnitAttr>:$atomic_add,
                        OptionalAttr<UnitAttr>:$compact);
@@ -96,7 +98,7 @@ def TlaDist_QuietOp
     : TlaDist_Op<"quiet", [MemoryEffects<[MemRead, MemWrite]>]> {
   let summary = "Wait for requests submitted to one PE";
   let arguments = (ins I32:$pe, I32:$qp_idx, Optional<AnyType>:$ub_tensor,
-                       OptionalAttr<ConfinedAttr<I32Attr, [IntMinValue<0>, IntMaxValue<7>]>>:$event_id,
+                       OptionalAttr<TlaDist_EventId>:$event_id,
                        StrAttr:$transport);
   let assemblyFormat = [{
     $pe `,` $qp_idx (`,` $ub_tensor^)? attr-dict `:` type($pe) `,` type($qp_idx)
@@ -106,14 +108,16 @@ def TlaDist_QuietOp
 
 class TlaDist_WorldCollective<string name>
     : TlaDist_Op<name, [MemoryEffects<[MemRead, MemWrite]>]> {
-  let arguments = (ins DefaultValuedStrAttr<StrAttr, "auto">:$transport);
-  let assemblyFormat = "attr-dict";
+  let arguments = (ins Optional<AnyType>:$ub_tensor, OptionalAttr<TlaDist_EventId>:$event_id,
+                       DefaultValuedStrAttr<StrAttr, "auto">:$transport);
+  let assemblyFormat = "($ub_tensor^ `:` type($ub_tensor))? attr-dict";
 }
 
 class TlaDist_TeamCollective<string name>
     : TlaDist_Op<name, [MemoryEffects<[MemRead, MemWrite]>]> {
-  let arguments = (ins I32:$team, DefaultValuedStrAttr<StrAttr, "auto">:$transport);
-  let assemblyFormat = "$team attr-dict";
+  let arguments = (ins I32:$team, Optional<AnyType>:$ub_tensor, OptionalAttr<TlaDist_EventId>:$event_id,
+                       DefaultValuedStrAttr<StrAttr, "auto">:$transport);
+  let assemblyFormat = "$team (`,` $ub_tensor^ `:` type($ub_tensor))? attr-dict";
 }
 
 def TlaDist_SyncOp : TlaDist_TeamCollective<"sync">;
@@ -128,7 +132,7 @@ class TlaDist_SignalOrWaitOp<string name, dag args>
 }
 
 def TlaDist_SignalOp : TlaDist_SignalOrWaitOp<"signal_op",
-    (ins TlaDist_Ptr:$addr, I32:$value, I32:$op, I32:$pe)>;
+    (ins TlaDist_Ptr:$addr, I32:$value, I32:$op, I32:$pe, AnyType:$ub_tensor, TlaDist_EventId:$event_id)>;
 
 def TlaDist_SignalWaitOp : TlaDist_SignalOrWaitOp<"signal_wait",
     (ins TlaDist_Ptr:$addr, I32:$cmp, I32:$value)> {

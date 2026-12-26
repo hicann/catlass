@@ -168,9 +168,8 @@ LogicalResult checkMteScratch(
     return success();
 }
 
-// SHMEM uses the scratch as raw storage. Pass a byte memref whose start is
-// the actual tile address, including the offset from its backing allocation.
-FailureOr<Value> buildControlBuffer(
+// Include the view offset and check the remaining allocation for both copy ABIs.
+FailureOr<Value> controlBufferAddress(
     Operation* op, const ::tla::TensorDescriptor& desc, int64_t bytes, PatternRewriter& rewriter)
 {
     auto capacity = ::tla::getStaticAllocationElementCount(desc.base);
@@ -206,9 +205,19 @@ FailureOr<Value> buildControlBuffer(
     if (offsetBytes)
         address =
             rewriter.create<arith::AddIOp>(loc, address, rewriter.create<arith::ConstantIntOp>(loc, offsetBytes, 64));
+    return address;
+}
+
+FailureOr<Value> buildControlBuffer(
+    Operation* op, const ::tla::TensorDescriptor& desc, int64_t bytes, PatternRewriter& rewriter)
+{
+    auto address = controlBufferAddress(op, desc, bytes, rewriter);
+    if (failed(address))
+        return failure();
+    Location loc = op->getLoc();
     auto space = cast<MemRefType>(desc.bridgedBaseMemrefType).getMemorySpace();
     auto bufferType = MemRefType::get({bytes}, rewriter.getI8Type(), AffineMap(), space);
-    Value buffer = rewriter.create<hivm::PointerCastOp>(loc, bufferType, address).getResult();
+    Value buffer = rewriter.create<hivm::PointerCastOp>(loc, bufferType, *address).getResult();
     // Match the descriptor ABI of the device helper. A fully static memref
     // would let HIVMC select its bare-pointer calling convention for quiet.
     return ::tla::castMemrefToType(rewriter, loc, buffer, ::tla::getDynamicStridedMemrefType(bufferType));
@@ -594,6 +603,26 @@ public:
     }
 };
 
+// The synchronization helpers use the actual UB tile address, not the allocation base.
+template <typename Op>
+LogicalResult appendSyncResources(Op op, SmallVectorImpl<Value>& args, int64_t bytes, PatternRewriter& rewriter)
+{
+    if (!op.getUbTensor() || !op.getEventIdAttr())
+        return op.emitOpError("requires both a UB scratch tensor and event_id");
+    auto tile = op.getUbTensor().template getDefiningOp<::tla::TensorDescOp>();
+    if (!tile)
+        return op.emitOpError("expected UB tensor descriptor");
+    auto desc = ::tla::descriptorFromTensorDescOp(tile);
+    if (failed(desc) || !desc->batch.empty())
+        return op.emitOpError("requires a rank-2 UB workspace");
+    auto address = controlBufferAddress(op, *desc, bytes, rewriter);
+    if (failed(address))
+        return failure();
+    args.push_back(*address);
+    args.push_back(rewriter.create<arith::ConstantIntOp>(op.getLoc(), op.getEventIdAttr().getInt(), 32));
+    return success();
+}
+
 template <typename Op>
 class LowerSignalOrWaitPattern final : public OpRewritePattern<Op> {
 public:
@@ -614,7 +643,19 @@ public:
         }
 
         SmallVector<Value> args(op->getOperands());
-        args.front() = rewriter.create<::tla::PtrToIntOp>(op.getLoc(), rewriter.getI64Type(), ptr).getResult();
+        if constexpr (std::is_same_v<Op, SignalOp>) {
+            // SignalOp survives pointer lowering so its workspace and event are still visible.
+            auto address = ptr.template getDefiningOp<::tla::IntToPtrOp>();
+            if (!address)
+                return op.emitOpError("cannot resolve the signal address");
+            args.front() = address.getAddr();
+            args.pop_back();
+            bool roce = rdmaEnabled(op) && constant(op.getOp()) != ACLSHMEM_SIGNAL_ADD;
+            if (failed(appendSyncResources(op, args, roce ? ACLSHMEM_RDMA_MTE_STAGING_UB_SIZE : 32, rewriter)))
+                return failure();
+        } else {
+            args.front() = rewriter.create<::tla::PtrToIntOp>(op.getLoc(), rewriter.getI64Type(), ptr).getResult();
+        }
         SmallVector<Type> operandTypes(ValueRange(args).getTypes());
         SmallVector<Type> resultTypes(op->getResultTypes());
         ModuleOp module = op->template getParentOfType<ModuleOp>();
@@ -649,13 +690,13 @@ public:
                 function->setAttr(kCommKernelAttr, UnitAttr::get(&getContext()));
         }
         ConversionTarget target(getContext());
-        target.addIllegalOp<ShmemPtrOp, SimtShmemPtrOp, SignalOp, SignalWaitOp, WaitOp, WaitUntilOp>();
+        target.addIllegalOp<ShmemPtrOp, SimtShmemPtrOp, SignalWaitOp, WaitOp, WaitUntilOp>();
         target.addLegalOp<::tla::PtrToIntOp, ::tla::IntToPtrOp, func::CallOp>();
         RewritePatternSet patterns(&getContext());
         patterns.add<LowerShmemPtrPattern<ShmemPtrOp>, LowerShmemPtrPattern<SimtShmemPtrOp>>(&getContext());
         patterns.add<
-            LowerSignalOrWaitPattern<SignalOp>, LowerSignalOrWaitPattern<SignalWaitOp>,
-            LowerSignalOrWaitPattern<WaitOp>, LowerSignalOrWaitPattern<WaitUntilOp>>(&getContext());
+            LowerSignalOrWaitPattern<SignalWaitOp>, LowerSignalOrWaitPattern<WaitOp>,
+            LowerSignalOrWaitPattern<WaitUntilOp>>(&getContext());
         if (failed(applyPartialConversion(module, target, std::move(patterns))))
             signalPassFailure();
     }
@@ -741,9 +782,18 @@ public:
         if (transport == "rdma" && !rdmaEnabled(op))
             return op.emitOpError("RDMA is not enabled for this module"), failure();
         std::string name = "tla_dist_" + transport.str() + "_" + op->getName().stripDialect().str();
-        SmallVector<Type> operandTypes(op->getOperandTypes());
+        SmallVector<Value> args;
+        if constexpr (std::is_same_v<Op, SyncOp> || std::is_same_v<Op, BarrierOp>)
+            args.push_back(op.getTeam());
+        if (transport == "mte") {
+            if (op.getUbTensor() || op.getEventIdAttr())
+                return op.emitOpError("MTE sync does not use a UB scratch tensor or event_id");
+        } else if (failed(appendSyncResources(op, args, ACLSHMEM_RDMA_MTE_STAGING_UB_SIZE, rewriter))) {
+            return failure();
+        }
+        SmallVector<Type> operandTypes(ValueRange(args).getTypes());
         auto callee = getOrCreateAivRuntimeCall(op->template getParentOfType<ModuleOp>(), name, operandTypes);
-        rewriter.replaceOpWithNewOp<func::CallOp>(op, callee, op->getOperands());
+        rewriter.replaceOpWithNewOp<func::CallOp>(op, callee, args);
         return success();
     }
 };
@@ -799,29 +849,40 @@ public:
             reservations.insert(entries.begin(), entries.end());
         }
         module.walk([&](Operation* op) {
+            bool blocking = isa<SignalOp, SyncOp, SyncAllOp, BarrierOp, BarrierAllOp>(op);
             bool copy = isa<GetNbiOp, PutNbiOp>(op);
-            if (!copy && !isa<QuietOp>(op))
+            if (!blocking && !copy && !isa<QuietOp>(op))
                 return;
             IntegerAttr eventId = op->getAttrOfType<IntegerAttr>("event_id");
             if (!eventId)
                 return;
-            StringRef transport = op->getAttrOfType<StringAttr>("transport").getValue();
             auto reserve = [&](::Pipe src, ::Pipe dst) {
                 reservations.insert(builder.getArrayAttr(
                     {::tla::PipeAttr::get(&getContext(), src), ::tla::PipeAttr::get(&getContext(), dst), eventId}));
             };
+            if (blocking) {
+                // Direct ADD uses only S -> MTE3. SET and auto collectives may use RoCE.
+                if (auto signal = dyn_cast<SignalOp>(op)) {
+                    int64_t action = constant(signal.getOp());
+                    if (action != ACLSHMEM_SIGNAL_SET)
+                        reserve(::Pipe::scalar, ::Pipe::mte3);
+                    if (action == ACLSHMEM_SIGNAL_ADD)
+                        return;
+                }
+                if (!rdmaEnabled(op))
+                    return;
+            }
+            StringRef transport = blocking ? "rdma" : op->getAttrOfType<StringAttr>("transport").getValue();
             if (copy && transport == "mte") {
                 reserve(::Pipe::mte2, ::Pipe::mte3);
-            } else if (transport == "rdma") {
+            } else if (transport == "rdma" || (copy && transport == "udma")) {
                 reserve(::Pipe::scalar, ::Pipe::mte3);
                 reserve(::Pipe::mte3, ::Pipe::scalar);
-                if (isHns1825)
+                if (transport == "rdma" && isHns1825)
                     reserve(::Pipe::mte2, ::Pipe::scalar);
-            } else if (copy && transport == "udma") {
-                reserve(::Pipe::scalar, ::Pipe::mte3);
-                reserve(::Pipe::mte3, ::Pipe::scalar);
             }
         });
+        // Automatic flag allocation skips these events. Explicit IDs may be reused after a wait.
         if (!reservations.empty())
             module->setAttr(::tla::reservedPipeEventsAttr, builder.getArrayAttr(reservations.getArrayRef()));
     }
@@ -899,8 +960,9 @@ public:
         patterns.add<LowerSimtQuietPattern>(&getContext());
         patterns.add<LowerNbiPattern<GetNbiOp>, LowerNbiPattern<PutNbiOp>>(&getContext(), baseMemrefCache);
         patterns.add<
-            LowerQuietPattern, LowerCollectivePattern<SyncOp>, LowerCollectivePattern<SyncAllOp>,
-            LowerCollectivePattern<BarrierOp>, LowerCollectivePattern<BarrierAllOp>>(&getContext());
+            LowerSignalOrWaitPattern<SignalOp>, LowerQuietPattern, LowerCollectivePattern<SyncOp>,
+            LowerCollectivePattern<SyncAllOp>, LowerCollectivePattern<BarrierOp>, LowerCollectivePattern<BarrierAllOp>>(
+            &getContext());
         if (failed(applyPatternsGreedily(module, std::move(patterns)))) {
             signalPassFailure();
             return;

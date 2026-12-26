@@ -6,7 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 
-"""Two-PE scalar store and wait tests on directly connected Ascend 950 NPUs."""
+"""Two-PE signal, wait and collective tests on directly connected Ascend 950 NPUs."""
 
 import argparse
 import os
@@ -17,6 +17,8 @@ from catlass import tla, tla_dist
 SENTINEL = -37
 SIGNAL_INDEX = 3
 INITIAL_SIGNAL = 5
+ADD_ROUNDS = 3
+SYNC_CASES = ("sync_auto", "sync_mte")
 
 
 @tla.kernel
@@ -49,21 +51,62 @@ def signal_exchange(
                 tla_dist.p(word, outgoing, pe)
 
 
+@tla.kernel
+def signal_and_sync(words: tla.Tensor, observed: tla.Tensor, rank: tla.Int32, pe: tla.Int32, case: tla.Constexpr[str]):
+    # Keep the first UB row live while the next two 128-byte rows alternate as workspaces.
+    buf = tla.allocate(3 * 32, tla.Int32, tla.AddressSpace.ub, 32)
+    pool = tla.make_tensor(
+        buf, tla.make_layout(tla.make_shape(3, 32), tla.make_stride(32, 1), layoutTag=tla.arch.RowMajor)
+    )
+    row = tla.make_shape(1, 32)
+    guard = tla.tile_view(pool, row, tla.make_coord(0, 0))
+    ctrl = tla.tile_view(pool, row, tla.make_coord(1, 0))
+    signal = tla_dist.params.SignalParams(ub_workspace=ctrl, event_id=3)
+    auto = tla_dist.params.SyncParams("auto", ub_workspace=ctrl, event_id=3)
+    sync = tla_dist.params.SyncParams("mte") if case == "sync_mte" else auto
+    with tla.cube():
+        tla.pipe_barrier(tla.pipes.ALL)
+    with tla.vector():
+        word = tla.tile_view(words, tla.make_shape(1, 1), tla.make_coord(0, SIGNAL_INDEX))
+        if tla.arch.sub_block_idx() == 0:
+            tla.copy(guard, words)
+            tla.pipe_barrier(tla.pipes.ALL)
+        tla_dist.sync(team=0, params=sync)
+        if tla.arch.sub_block_idx() == 0:
+            tla_dist.signal_op(word, 17 + rank * 14, tla_dist.SIGNAL_SET, pe, params=signal)
+        tla_dist.barrier(team=0, params=auto)
+        # Only the local PE performs ADD. PCIe peers need no remote atomic support.
+        for i in tla.range_constexpr(ADD_ROUNDS):
+            if tla.arch.sub_block_idx() == 0:
+                tile = tla.tile_view(pool, row, tla.make_coord(1 + i % 2, 0))
+                params = tla_dist.params.SignalParams(ub_workspace=tile, event_id=3)
+                tla_dist.signal_op(word, 1, tla_dist.SIGNAL_ADD, rank, params=params)
+            tla_dist.sync_all(params=sync)
+        if tla.arch.sub_block_idx() == 0:
+            tla.copy(observed, guard)
+        tla_dist.barrier_all(params=auto)
+
+
 def run_case(runtime, allocate, case):
     torch = runtime.torch
     rank = runtime.rank
     pe = 1 - rank
     error = None
     try:
-        words = allocate((1, 8), torch.int32)
+        shape = (1, 32) if case in SYNC_CASES else (1, 8)
+        words = allocate(shape, torch.int32)
         words.fill_(SENTINEL)
         observed = torch.full_like(words, SENTINEL)
-        expected_words = torch.full((1, 8), SENTINEL, dtype=torch.int32)
+        expected_words = torch.full(shape, SENTINEL, dtype=torch.int32)
         expected_observed = expected_words.clone()
         words[0, SIGNAL_INDEX] = INITIAL_SIGNAL
         incoming = 17 + pe * 14
         expected_words[0, SIGNAL_INDEX] = incoming
-        expected_observed[0, 0] = incoming
+        if case in SYNC_CASES:
+            expected_words[0, SIGNAL_INDEX] += ADD_ROUNDS
+            expected_observed[0, SIGNAL_INDEX] = INITIAL_SIGNAL
+        else:
+            expected_observed[0, 0] = incoming
         args = (
             tla.from_dlpack(words, layout_tag=tla.arch.RowMajor),
             tla.from_dlpack(observed, layout_tag=tla.arch.RowMajor),
@@ -74,14 +117,15 @@ def run_case(runtime, allocate, case):
         error = f"input preparation failed: {exc}"
     runtime.check_errors(error)
 
-    artifact = runtime.compile(signal_exchange, *args, case)
+    kernel = signal_and_sync if case in SYNC_CASES else signal_exchange
+    artifact = runtime.compile(kernel, *args, case)
     runtime.launch(artifact, *args)
     runtime.assert_equal(words, expected_words)
     runtime.assert_equal(observed, expected_observed)
 
 
 def main():
-    cases = ("wait", "wait_op", "signal_wait")
+    cases = ("wait", "wait_op", "signal_wait", *SYNC_CASES)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--case", choices=cases, help="run one case (default: run all)")
     options = parser.parse_args()

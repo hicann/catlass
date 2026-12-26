@@ -69,9 +69,48 @@ __simt_callee__ __attribute__((always_inline)) int32_t tla_dist_simt_team_n_pes(
     aclshmemx_udma_qp_quiet(pe, qp_idx);
 }
 
-[aicore] __attribute__((always_inline)) void tla_dist_signal_op(uint64_t addr, int32_t value, int32_t op, int32_t pe)
+[aicore] __attribute__((always_inline)) void tla_dist_signal_op(
+    uint64_t addr, int32_t value, int32_t op, int32_t pe, uint64_t ub, int32_t event)
 {
-    aclshmemx_signal_op(reinterpret_cast<__gm__ int32_t*>(addr), value, op, pe);
+    auto* state = aclshmemi_get_state();
+    if (!state || pe < 0 || pe >= state->npes) {
+        aclshmemi_kernel_abort("Invalid signal PE\n");
+        return;
+    }
+    auto* signal = reinterpret_cast<__gm__ int32_t*>(addr);
+    auto transport = state->topo_list[pe];
+    if (pe == state->mype || (transport & ACLSHMEM_TRANSPORT_MTE)) {
+        auto* remote = reinterpret_cast<__gm__ int32_t*>(aclshmem_ptr(signal, pe));
+        if (op == ACLSHMEM_SIGNAL_SET) {
+            aclshmemi_signal_set(remote, value);
+            return;
+        }
+        // Match SHMEM's direct ADD, but stage the increment in the caller's UB.
+        if (op == ACLSHMEM_SIGNAL_ADD) {
+            AscendC::PipeBarrier<PIPE_ALL>();
+            AscendC::LocalTensor<int32_t> increment(AscendC::TPosition::VECIN, ub, 1);
+            increment.SetValue(0, value);
+            AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(event);
+            AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(event);
+            AscendC::SetAtomicAdd<int32_t>();
+            aclshmemi_copy_ub2gm(remote, reinterpret_cast<__ubuf__ int32_t*>(ub), sizeof(int32_t));
+            AscendC::SetAtomicNone();
+            AscendC::PipeBarrier<PIPE_ALL>();
+            return;
+        }
+    }
+#if TLA_DIST_ENABLE_RDMA
+    // aclshmemx_roce_atomic_set uses the default UB. Supply both CAS and quiet with the same explicit resources.
+    if (op == ACLSHMEM_SIGNAL_SET && (transport & ACLSHMEM_TRANSPORT_ROCE)) {
+        AscendC::LocalTensor<uint32_t> ub32(AscendC::TPosition::VECOUT, ub, UB_ALIGN_SIZE / sizeof(uint32_t));
+        AscendC::LocalTensor<uint64_t> ub64(
+            AscendC::TPosition::VECOUT, ub + UB_ALIGN_SIZE, UB_ALIGN_SIZE / sizeof(uint64_t));
+        aclshmemi_roce_amo_cas<int32_t, true>(signal, nullptr, pe, 0, value, 0, UINT64_MAX, 0, ub64, ub32, event);
+        aclshmemx_roce_quiet(pe, reinterpret_cast<__ubuf__ uint8_t*>(ub), event);
+        return;
+    }
+#endif
+    aclshmemi_kernel_abort("Unsupported signal operation or unreachable PE\n");
 }
 
 [aicore] __attribute__((always_inline)) int32_t tla_dist_signal_wait(uint64_t addr, int32_t cmp, int32_t value)

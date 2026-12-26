@@ -15,8 +15,9 @@ if _find_spec(f"{__name__}._pipeline") is None:
         "Distributed support is disabled in this CATLASS build. Run 'bash build.sh --enable-dist' in python/tla_dsl."
     )
 
-from . import direct, params, rma
+from . import collective, direct, params, rma
 from ._bc_compile import autobuild_on_import as _autobuild_on_import
+from .collective import barrier, barrier_all, sync, sync_all
 from .direct import (
     CMP_EQ,
     CMP_GE,
@@ -24,12 +25,16 @@ from .direct import (
     CMP_LE,
     CMP_LT,
     CMP_NE,
+    SIGNAL_ADD,
+    SIGNAL_SET,
     ComparisonType,
+    SignalOp,
     my_pe,
     n_pes,
     quiet,
     quiet_block,
     quiet_warp,
+    signal_op,
     signal_wait,
     team_my_pe,
     team_n_pes,
@@ -59,7 +64,13 @@ __all__ = [
     "CMP_LE",
     "CMP_LT",
     "CMP_NE",
+    "SIGNAL_ADD",
+    "SIGNAL_SET",
     "ComparisonType",
+    "SignalOp",
+    "barrier",
+    "barrier_all",
+    "collective",
     "direct",
     "g",
     "get_block",
@@ -81,7 +92,10 @@ __all__ = [
     "quiet_block",
     "quiet_warp",
     "rma",
+    "signal_op",
     "signal_wait",
+    "sync",
+    "sync_all",
     "team_my_pe",
     "team_n_pes",
     "wait",

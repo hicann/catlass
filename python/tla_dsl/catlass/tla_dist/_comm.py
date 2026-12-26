@@ -112,6 +112,39 @@ def _simt_qp_operand(name: str, params: UDMARemoteCopyParams, loc: ir.Location |
     return _qp_operand(name, params.qp_idx, loc)
 
 
+def _validate_contiguous_tensor(name, arg):
+    _core._require_category(name, "view", arg, "tensor", 0)
+    value = _core._as_value(arg)
+    desc = _core._tla_tensor_type_for_mlir_value(value)
+    shape = tuple(_core._flatten_tla_tuple(desc.origin_shape))
+    stride = tuple(_core._flatten_tla_tuple(desc.stride))
+    if len(shape) != len(stride) or not 1 <= len(shape) <= 2:
+        raise TlaLoweringError(f"{name} requires a contiguous rank-1 or rank-2 view")
+    if any(not isinstance(e, int) or e < 0 for e in shape):
+        raise TlaLoweringError(f"{name} requires known logical extents")
+    # A compact column-major view is also one contiguous range in memory.
+    layout = desc.layout_tag.replace("_", "").lower()
+    if layout not in ("rowmajor", "columnmajor", "vectorlayout"):
+        raise TlaLoweringError(f"{name} requires a linear tensor layout")
+    axes = tuple(zip(shape, stride, strict=True))
+    count = 1
+    for extent, step in axes if layout == "columnmajor" else reversed(axes):
+        if extent > 1 and step != count:
+            raise TlaLoweringError(f"{name} requires a provably contiguous view with known logical extents")
+        count *= extent
+    dtype = Numeric.from_dtype_token(desc.element_type)
+    if dtype.dtype not in ("f16", "bf16", "f32") and not (dtype.is_integer and dtype.width in (8, 16, 32, 64)):
+        raise TlaLoweringError(f"{name} does not support dtype {desc.element_type}")
+    return value, dtype, desc.addrspace.lower(), count
+
+
+def _validate_scalar_gm_tensor(name, tensor):
+    value, dtype, space, count = _validate_contiguous_tensor(name, tensor)
+    if count != 1 or space != "gm":
+        raise TlaLoweringError(f"{name} requires a single-element symmetric GM view")
+    return value, dtype
+
+
 def _workspace_and_event(name: str, workspace: Tensor | None, event_id: int | None, *, dtype: str | None = None):
     if workspace is None or event_id is None:
         raise TlaLoweringError(f"{name} requires both ub_workspace and event_id")
