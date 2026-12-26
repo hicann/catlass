@@ -453,6 +453,22 @@ int32_t GetMLATilingParam(const MLAInfo &mlaInfo, uint32_t &blockDim, uint32_t *
         cerr << "[ERROR] blockSize != 128 is not supported." << endl;
         return -1;
     }
+    if (mlaInfo.batch < NUM1) {
+        cerr << "[ERROR] batch must be positive, got " << mlaInfo.batch << "." << endl;
+        return -1;
+    }
+    for (int32_t i = 0; i < mlaInfo.batch; ++i) {
+        int32_t qSeqLen = *(mlaInfo.qSeqLen + i);
+        if (qSeqLen < NUM1 || qSeqLen > NUM4) {
+            cerr << "[ERROR] qSeqLen (" << qSeqLen << ") must be in [1, 4]." << endl;
+            return -1;
+        }
+        int32_t kvSeqLen = *(mlaInfo.kvSeqLen + i);
+        if (kvSeqLen < NUM0) {
+            cerr << "[ERROR] kvSeqLen (" << kvSeqLen << ") must be non-negative." << endl;
+            return -1;
+        }
+    }
 
     std::vector<AddrOffsetPerBatch> addrOffsetsPerBatch(mlaInfo.batch);
     uint64_t currentQSeqOffset = 0;
@@ -480,10 +496,10 @@ int32_t GetMLATilingParam(const MLAInfo &mlaInfo, uint32_t &blockDim, uint32_t *
         sortedIndices[i] = i;
     }
 
-    std::vector<std::vector<uint32_t>> realPreTaskNums(mlaInfo.batch, std::vector<uint32_t>(NUM512));
+    std::vector<std::vector<uint32_t>> realPreTaskNums(mlaInfo.batch, std::vector<uint32_t>(NUM4));
     int32_t preTaskNum = 0;
     for (int32_t i = 0; i < mlaInfo.batch; ++i) {
-        uint32_t qSeqlen = static_cast<uint32_t>(*(mlaInfo.qSeqLen + i));
+        int32_t qSeqlen = *(mlaInfo.qSeqLen + i);
         for (int32_t token = 0; token < qSeqlen; token++) {
             realPreTaskNums[i][token] = preTaskNum;
             preTaskNum++;
@@ -498,9 +514,6 @@ int32_t GetMLATilingParam(const MLAInfo &mlaInfo, uint32_t &blockDim, uint32_t *
     int32_t totalKvNumtokens = 0;
     for (int32_t seqIdx = 0; seqIdx < mlaInfo.batch; seqIdx++) {
         int32_t qSeqLen = *(mlaInfo.qSeqLen + seqIdx);
-        if (qSeqLen > NUM4) {
-            cerr << "[ERROR] qSeqLen > 4 is not supported." << endl;
-        }
         int32_t kvSeqLen = *(mlaInfo.kvSeqLen + seqIdx);
         qSeqLen = (kvSeqLen == 0) ? 0 : qSeqLen;
         maxQseqlen = std::max(qSeqLen, maxQseqlen);

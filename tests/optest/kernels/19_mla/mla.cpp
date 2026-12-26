@@ -13,6 +13,7 @@
 
 #include <acl/acl.h>
 #include <iostream>
+#include <stdexcept>
 
 #include "catlass_kernel_prebuilt.h"
 #include "kernel_operator.h"
@@ -125,7 +126,15 @@ void MLAImpl(const uint32_t blockNum, aclrtStream stream, const MlaParams &param
     mlaInfo.batch = batch;
     mlaInfo.qSeqLen = const_cast<int32_t *>(params.qSeqHost.data());
     mlaInfo.kvSeqLen = const_cast<int32_t *>(params.kvSeqHost.data());
-    MLATiling::GetMLATilingParam(mlaInfo, blockDim, reinterpret_cast<uint32_t *>(tilingHost));
+    if (MLATiling::GetMLATilingParam(mlaInfo, blockDim, reinterpret_cast<uint32_t *>(tilingHost)) != 0) {
+        ACL_CHECK(aclrtFreeHost(tilingHost));
+        ACL_CHECK(aclrtFree(tilingDevice));
+        ACL_CHECK(aclrtFree(globaloDevice));
+        ACL_CHECK(aclrtFree(oTmpDevice));
+        ACL_CHECK(aclrtFree(pDevice));
+        ACL_CHECK(aclrtFree(sDevice));
+        throw std::runtime_error("Invalid MLA tiling parameters");
+    }
     uint32_t tilingKey = MLATiling::GetMLATilingKey(
         numHeads, dTypeKey, reinterpret_cast<const uint32_t *>(tilingHost));
 
