@@ -44,6 +44,7 @@ def fake_build(tmp_path: Path, monkeypatch):
     (stubs / "Scalar" / "program_counter.cpp").write_text("program_counter")
     (stubs / "Scalar" / "scalar_bit_op.cpp").write_text("scalar_bit_op")
     (stubs / "Scalar" / "store_bypass_dcache.cpp").write_text("store_bypass_dcache")
+    (stubs / "Scalar" / "trace.cpp").write_text("trace")
     (stubs / "Vector" / "basic_arithmetic.cpp").write_text("arithmetic")
     (stubs / "Vector" / "gather_block.cpp").write_text("gather_block")
     (stubs / "Vector" / "load.cpp").write_text("load")
@@ -291,6 +292,7 @@ def test_ar_stubs_invalidate_the_previous_bitcode_cache(fake_build, monkeypatch)
         ("Vector", "simt_fma"),
         ("Vector", "simt_rem"),
         ("Scalar", "scalar_bit_op"),
+        ("Scalar", "trace"),
     ],
 )
 def test_updated_stubs_rebuild_the_bitcode_cache(fake_build, subdir, stub):
@@ -443,6 +445,7 @@ def test_icache_aggregate_rebuilds_preexisting_counter_cache(fake_build):
         "scalar_bit_op",
         "print_tensor",
         "store_bypass_dcache",
+        "trace",
     }
     assert set(aiv.read_text().splitlines()) == {
         "arange_reg",
@@ -473,5 +476,6 @@ def test_icache_aggregate_rebuilds_preexisting_counter_cache(fake_build):
         "scalar_bit_op",
         "store",
         "store_bypass_dcache",
+        "trace",
         "vec_b64_2xvl",
     }

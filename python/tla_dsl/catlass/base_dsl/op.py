@@ -31,6 +31,7 @@ from catlass._mlir import ir as mlir_ir  # type: ignore[assignment]
 from .. import _tla_type_bridge
 
 if TYPE_CHECKING:
+    from ..core_api import _TraceMarker
     from ..tla.ffi import ExternFunction
 
 _IdentityBinding = tuple[Any, Any]
@@ -68,6 +69,8 @@ class _FrontendEmitState:
     mutex_guard_depth: int = 0
     prof_started: bool = False
     prof_ended: bool = False
+    #: Kernel-level markers' issuing cores are known only after the whole body is emitted.
+    trace_markers: list[_TraceMarker] = field(default_factory=list)
     #: Stack of enclosing region wrappers, each one of "cube" / "vector" /
     #: "vec.func" (the wrapper's own name).
     active_regions: list[str] = field(default_factory=list)

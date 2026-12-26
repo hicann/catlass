@@ -65,6 +65,30 @@ inline constexpr StringLiteral kRmemAllocAttrName = "tla.rmem_alloc";
 void emitCopyRuntimeCall(
     PatternRewriter& rewriter, CopyOp op, func::FuncOp callee, ValueRange operands, Value dstMemref);
 
+inline FailureOr<hivm::PIPE> getHivmPipe(Pipe pipe)
+{
+    switch (pipe) {
+        case Pipe::scalar:
+            return hivm::PIPE::PIPE_S;
+        case Pipe::vector:
+            return hivm::PIPE::PIPE_V;
+        case Pipe::cube:
+            return hivm::PIPE::PIPE_M;
+        case Pipe::mte1:
+            return hivm::PIPE::PIPE_MTE1;
+        case Pipe::mte2:
+            return hivm::PIPE::PIPE_MTE2;
+        case Pipe::mte3:
+            return hivm::PIPE::PIPE_MTE3;
+        case Pipe::all:
+            return hivm::PIPE::PIPE_ALL;
+        case Pipe::fix:
+            return hivm::PIPE::PIPE_FIX;
+        default:
+            return failure();
+    }
+}
+
 inline hivm::TModuleCoreType toModuleCoreType(hivm::TFuncCoreType coreType)
 {
     switch (coreType) {

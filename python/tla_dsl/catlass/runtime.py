@@ -415,6 +415,8 @@ _CORE_API_EXPORTS = (
     "prof_start",
     "prof_end",
     "prof_scope",
+    "trace_start",
+    "trace_end",
     "local_mem_bar",
     "data_sync_barrier",
     "mutex",

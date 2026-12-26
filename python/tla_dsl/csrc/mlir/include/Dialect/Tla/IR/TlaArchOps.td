@@ -29,6 +29,19 @@ def Tla_ProfEndOp : Tla_Op<"prof_end", []> {
   let assemblyFormat = [{ attr-dict }];
 }
 
+class Tla_TraceOp<string mnemonic> : Tla_Op<mnemonic, []> {
+  let arguments = (ins Tla_PipeAttr:$pipe, ConfinedAttr<I32Attr, [IntNonNegative, IntMaxValue<1023>]>:$apid);
+  let assemblyFormat = "`[` $pipe `]` $apid attr-dict";
+}
+
+def Tla_TraceStartOp : Tla_TraceOp<"trace_start"> {
+  let summary = "Mark the start of a trace interval on the selected pipe";
+}
+
+def Tla_TraceEndOp : Tla_TraceOp<"trace_end"> {
+  let summary = "Mark the end of a trace interval on the selected pipe";
+}
+
 // Grid coordinates. Used by every kernel -- SIMD, SIMT, cube and mixed alike.
 def Tla_GetSystemCycleOp : Tla_Op<"arch.get_system_cycle", []> {
   let summary = "Read the issuing core's raw system counter";

@@ -1,0 +1,112 @@
+// RUN: split-file %s %t
+// RUN: not %tla_compile %t/aic.mlir -o - 2>&1 | %filecheck %s --check-prefix=AIC
+// RUN: not %tla_compile %t/aiv.mlir -o - 2>&1 | %filecheck %s --check-prefix=AIV
+// RUN: not %tla_compile %t/mix-mte3.mlir -o - 2>&1 | %filecheck %s --check-prefix=AIC --implicit-check-not=warning:
+// RUN: not %tla_compile %t/mix-cube.mlir -o - 2>&1 | %filecheck %s --check-prefix=AIV --implicit-check-not=warning:
+// RUN: not %tla_compile %t/duplicate.mlir -o - 2>&1 | %filecheck %s --check-prefix=DUPLICATE
+// RUN: not %tla_compile %t/missing.mlir -o - 2>&1 | %filecheck %s --check-prefix=MISSING
+// RUN: not %tla_compile %t/mismatch.mlir -o - 2>&1 | %filecheck %s --check-prefix=MISMATCH
+
+// AIC: error: trace pipe 'mte3' is unsupported on AIC
+// AIV: error: trace pipe 'cube' is unsupported on AIV
+// DUPLICATE: error: apid 4 already has an open trace interval on AIC
+// MISSING: error: missing trace_end for apid 5 in missing_mix_aiv
+// MISMATCH: error: expected an unmatched trace_start for apid 6 on AIV/vector
+
+//--- aic.mlir
+module {
+  tla.func @aic_only() {
+    tla.trace_start[<mte3>] 1
+    "tla.cube"() ({
+      tla.pipe_barrier[<cube>]
+    }) : () -> ()
+    tla.trace_end[<mte3>] 1
+    tla.return
+  }
+}
+
+//--- aiv.mlir
+module {
+  tla.func @aiv_only() {
+    tla.trace_start[<cube>] 2
+    "tla.vector"() ({
+      tla.pipe_barrier[<mte3>]
+    }) : () -> ()
+    tla.trace_end[<cube>] 2
+    tla.return
+  }
+}
+
+//--- mix-mte3.mlir
+module {
+  tla.func @mix_mte3() {
+    tla.trace_start[<mte3>] 3
+    "tla.cube"() ({
+      tla.pipe_barrier[<cube>]
+    }) : () -> ()
+    "tla.vector"() ({
+      tla.pipe_barrier[<mte3>]
+    }) : () -> ()
+    tla.trace_end[<mte3>] 3
+    tla.return
+  }
+}
+
+//--- mix-cube.mlir
+module {
+  tla.func @mix_cube() {
+    tla.trace_start[<cube>] 3
+    "tla.cube"() ({
+      tla.pipe_barrier[<cube>]
+    }) : () -> ()
+    "tla.vector"() ({
+      tla.pipe_barrier[<mte3>]
+    }) : () -> ()
+    tla.trace_end[<cube>] 3
+    tla.return
+  }
+}
+
+//--- duplicate.mlir
+module {
+  tla.func @duplicate() {
+    tla.trace_start[<scalar>] 4
+    "tla.cube"() ({
+      tla.trace_start[<cube>] 4
+      tla.trace_end[<cube>] 4
+    }) : () -> ()
+    "tla.vector"() ({
+      tla.pipe_barrier[<mte3>]
+    }) : () -> ()
+    tla.trace_end[<scalar>] 4
+    tla.return
+  }
+}
+
+//--- missing.mlir
+module {
+  tla.func @missing() {
+    tla.trace_start[<mte2>] 5
+    "tla.cube"() ({
+      tla.trace_end[<mte2>] 5
+    }) : () -> ()
+    "tla.vector"() ({
+      tla.pipe_barrier[<mte3>]
+    }) : () -> ()
+    tla.return
+  }
+}
+
+//--- mismatch.mlir
+module {
+  tla.func @mismatch() {
+    "tla.cube"() ({
+      tla.pipe_barrier[<cube>]
+    }) : () -> ()
+    "tla.vector"() ({
+      tla.trace_start[<scalar>] 6
+      tla.trace_end[<vector>] 6
+    }) : () -> ()
+    tla.return
+  }
+}

@@ -14,7 +14,7 @@ Do not regenerate this file from a glossary.
 
 [语言参考](index.md) | [API 速查](../quick_reference.md)
 
-kernel 内标量 / tensor 调试打印与异常终止。
+在 kernel 内打印标量和 Tensor、通过异常终止 kernel、采集性能数据或跟踪指定流水线上的执行区间。
 
 ## 本页符号
 
@@ -25,6 +25,8 @@ kernel 内标量 / tensor 调试打印与异常终止。
 | [`tla.prof_start`](#tlaprof_start) | 在当前位置启动尽力而为的设备性能采集。 |
 | [`tla.prof_end`](#tlaprof_end) | 结束 `tla.prof_start()` 开启的区间。 |
 | [`tla.prof_scope`](#tlaprof_scope) | 在代码块前后发出相同的 start/end 对，不移动或扩大区间。 |
+| [`tla.trace_start`](#tlatrace_start) | 在指定流水线上开始一个跟踪区间。 |
+| [`tla.trace_end`](#tlatrace_end) | 结束 `tla.trace_start` 开启的跟踪区间。 |
 
 ## `tla.print`
 
@@ -197,4 +199,79 @@ with tla.vector():
     with tla.prof_scope():
         with tla.vec.func(mode="simd"):
             dst.store(tla.add(lhs.load(), rhs.load()))
+```
+
+---
+
+## `tla.trace_start`
+
+**源码：** [`catlass.core_api.trace_start`](../../../../catlass/core_api.py)
+
+功能说明：
+
+在指定流水线上开始一个跟踪区间。起始标记前后各有一个全流水线屏障。
+
+函数原型：
+
+```python
+tla.trace_start(pipe: PipeLike | int = tla.pipes.SCALAR, apid: int | None = None) -> None
+```
+
+参数说明：
+
+- `pipe` 在编译时从 `tla.pipes` 中选择一条流水线，不能取 `ALL`。
+- `apid` 为区间 ID，须为编译时已知的 Python 整数，取值范围为 0～1023。
+- `tla.trace_start(apid)` 使用 `SCALAR` 流水线，`tla.trace_start(pipe, apid)` 显式指定流水线。
+
+约束说明：
+
+- 两类核均支持 `SCALAR` 和 `MTE2`。Cube 还支持 `CUBE`、`MTE1` 和 `FIX`，Vector 还支持 `VECTOR` 和 `MTE3`。
+- 在单核 kernel 中或在 `tla.cube()`、`tla.vector()` 区域内指定当前核不支持的流水线会导致编译报错。
+- 在 MIX kernel 中，`tla.cube()` 和 `tla.vector()` 区域外仅支持 `SCALAR` 和 `MTE2`。其他流水线的跟踪标记须放在对应的核区域内。
+- 复用区间 ID 前，须在同一核的同一流水线上调用 `tla.trace_end` 结束该区间。在 MIX kernel 中，落到同一核上的 kernel 外层标记和区域内标记共用区间 ID。
+- 在 SIMD 和 SIMT 模式下，跟踪标记均须放在 `tla.vec.func()` 外部。
+
+调用示例：
+
+```python
+with tla.cube():
+    tla.trace_start(tla.pipes.CUBE, 2)
+    tla.mmad(acc, lhs, rhs, init_c=True)
+    tla.trace_end(tla.pipes.CUBE, 2)
+```
+
+---
+
+## `tla.trace_end`
+
+**源码：** [`catlass.core_api.trace_end`](../../../../catlass/core_api.py)
+
+功能说明：
+
+结束 `tla.trace_start` 开启的跟踪区间。结束标记前后各有一个全流水线屏障。
+
+函数原型：
+
+```python
+tla.trace_end(pipe: PipeLike | int = tla.pipes.SCALAR, apid: int | None = None) -> None
+```
+
+参数说明：
+
+- `pipe` 和 `apid` 必须与同一核上的起始标记一致。
+- `tla.trace_end(apid)` 使用 `SCALAR` 流水线，`tla.trace_end(pipe, apid)` 显式指定流水线。
+
+约束说明：
+
+- 每条执行路径上的起始标记和结束标记都必须配对。编译器按核检查实际生成的标记顺序。
+- 在 MIX kernel 中，`tla.cube()` 和 `tla.vector()` 区域外仅支持 `SCALAR` 和 `MTE2`。
+- 在 SIMD 和 SIMT 模式下，跟踪标记均须放在 `tla.vec.func()` 外部。
+
+调用示例：
+
+```python
+with tla.cube():
+    tla.trace_start(0)
+    tla.mmad(acc, lhs, rhs, init_c=True)
+    tla.trace_end(0)
 ```

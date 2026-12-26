@@ -15,7 +15,7 @@ from __future__ import annotations
 import inspect
 from dataclasses import dataclass, field as dataclass_field
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Mapping, Sequence
 
 from catlass._mlir import ir as mlir_ir  # type: ignore[assignment]
 
@@ -59,6 +59,9 @@ from .frontend_diagnostics import (
     traceback_location_for_user_code,
 )
 from .tla.typing import Tensor
+
+if TYPE_CHECKING:
+    from .core_api import _TraceMarker
 
 
 class TlaLoweringError(FrontendDiagnosticError):
@@ -565,6 +568,67 @@ def _rebuild_tree_argument_proxies(
         call_args_for_fn[index] = tree_unflatten(leaves, tree.treedef)
 
 
+def _kernel_cores(func_op: mlir_ir.Operation) -> tuple[str, ...]:
+    """Match TlaLowerFuncPass::inferFuncCoreType, including the regionless AIV default."""
+    has_cube = has_vector = False
+
+    def visit(op: mlir_ir.Operation) -> mlir_ir.WalkResult:
+        nonlocal has_cube, has_vector
+        if op.name == "tla.cube":
+            has_cube = True
+        elif op.name == "tla.vector":
+            has_vector = True
+        return mlir_ir.WalkResult.INTERRUPT if has_cube and has_vector else mlir_ir.WalkResult.ADVANCE
+
+    func_op.walk(visit)
+    if has_cube and has_vector:
+        return ("cube", "vector")
+    return ("cube",) if has_cube else ("vector",)
+
+
+_TRACE_PIPES = {
+    "cube": {"scalar", "mte2", "cube", "mte1", "fix"},
+    "vector": {"scalar", "mte2", "vector", "mte3"},
+}
+
+
+def _trace_error(marker: _TraceMarker, message: str) -> runtime.TlaCoreAPIError:
+    where = f" at {marker.loc}" if marker.loc is not None else ""
+    return runtime.TlaCoreAPIError(f"tla.{marker.op_name}: {message}{where}")
+
+
+def _validate_trace_markers(markers: Sequence[_TraceMarker], kernel_cores: tuple[str, ...]) -> None:
+    active: dict[tuple[str, int], _TraceMarker] = {}
+    for marker in markers:
+        # MIX splitting clones outer markers into both functions, each with its own ID space.
+        cores = (marker.region,) if marker.region is not None else kernel_cores
+        if any(marker.pipe not in _TRACE_PIPES[core] for core in cores):
+            if len(cores) == 2:
+                raise _trace_error(
+                    marker,
+                    f"unsupported trace pipe '{marker.pipe}' at MIX kernel level. "
+                    "Use SCALAR or MTE2, or move the marker into the corresponding tla.cube() or tla.vector() region",
+                )
+            raise _trace_error(marker, f"unsupported trace pipe '{marker.pipe}' in {cores[0]}")
+
+        for core in cores:
+            key = (core, marker.apid)
+            if marker.op_name == "trace_start":
+                if key in active:
+                    raise _trace_error(marker, f"apid {marker.apid} already has an open trace interval on {core}")
+                active[key] = marker
+            else:
+                if key not in active or active[key].pipe != marker.pipe:
+                    raise _trace_error(
+                        marker, f"expected an unmatched trace_start for apid {marker.apid} on {core}/{marker.pipe}"
+                    )
+                del active[key]
+
+    if active:
+        (core, apid), start = next(iter(active.items()))
+        raise _trace_error(start, f"missing trace_end for apid {apid} on {core}/{start.pipe}")
+
+
 def _build_tla_func(
     *,
     fn: Any,
@@ -819,24 +883,10 @@ def _build_tla_func(
                     core_types,
                 ) in source_compile_configs.items()
             )
-            if core_ratio is not None:
-                has_cube = False
-                has_vector = False
-
-                def _walk_regions(op: mlir_ir.Operation) -> None:
-                    nonlocal has_cube, has_vector
-                    name = op.name
-                    if name == "tla.cube":
-                        has_cube = True
-                    elif name == "tla.vector":
-                        has_vector = True
-                    for region in op.regions:
-                        for block in region.blocks:
-                            for child in block.operations:
-                                _walk_regions(child)
-
-                _walk_regions(func_op)
-                if not (has_cube and has_vector):
+            if core_ratio is not None or frontend_state.trace_markers:
+                kernel_cores = _kernel_cores(func_op)
+                _validate_trace_markers(frontend_state.trace_markers, kernel_cores)
+                if core_ratio is not None and len(kernel_cores) != 2:
                     raise TlaLoweringError(
                         "core_ratio is only valid on MIX kernels that contain both tla.cube and tla.vector regions"
                     )

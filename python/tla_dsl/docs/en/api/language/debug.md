@@ -12,7 +12,7 @@ Do not edit manually. Update docstrings/Examples in catlass/core_api.py
 
 [Language Reference](index.md) | [API Quick Reference](../quick_reference.md)
 
-In-kernel scalar / tensor debug printing and exception termination.
+Print scalars and tensors, terminate a kernel with an exception, collect profiling data, or trace intervals on a pipeline.
 
 ## Symbols on this page
 
@@ -23,6 +23,8 @@ In-kernel scalar / tensor debug printing and exception termination.
 | [`tla.prof_start`](#tlaprof_start) | Start best-effort device profiling at this position. |
 | [`tla.prof_end`](#tlaprof_end) | End the interval opened by `tla.prof_start()`. |
 | [`tla.prof_scope`](#tlaprof_scope) | Emit the same profiling start/end pair around the body without moving or widening it. |
+| [`tla.trace_start`](#tlatrace_start) | Start a trace interval on the selected pipe. |
+| [`tla.trace_end`](#tlatrace_end) | End the interval opened by `tla.trace_start`. |
 
 ## `tla.print`
 
@@ -227,4 +229,79 @@ with tla.vector():
     with tla.prof_scope():
         with tla.vec.func(mode="simd"):
             dst.store(tla.add(lhs.load(), rhs.load()))
+```
+
+---
+
+## `tla.trace_start`
+
+**Source:** [`catlass.core_api.trace_start`](../../../../catlass/core_api.py)
+
+Description:
+
+Start a trace interval on the selected pipe. An all-pipe barrier precedes and follows the start marker.
+
+Prototype:
+
+```python
+tla.trace_start(pipe: PipeLike | int = tla.pipes.SCALAR, apid: int | None = None) -> None
+```
+
+Parameters:
+
+- `pipe` selects a single pipeline from `tla.pipes` at compile time. `ALL` is invalid.
+- `apid` is the interval ID, a compile-time Python integer from 0 through 1023.
+- Use `tla.trace_start(apid)` for `SCALAR` or `tla.trace_start(pipe, apid)` to select a pipe.
+
+Constraints:
+
+- Both cores support `SCALAR` and `MTE2`. Cube also supports `CUBE`, `MTE1` and `FIX`. Vector also supports `VECTOR` and `MTE3`.
+- An unsupported pipe in a single-core kernel or inside `tla.cube()` or `tla.vector()` causes a compilation error.
+- In a MIX kernel, only `SCALAR` and `MTE2` are valid outside `tla.cube()` and `tla.vector()`. Place markers for other pipes inside the corresponding core region.
+- Close the interval with `tla.trace_end` on the same core and pipe before reusing the ID. In MIX kernels, kernel-level and region markers share IDs on each issuing core.
+- Place trace markers outside `tla.vec.func()` in both SIMD and SIMT modes.
+
+Example:
+
+```python
+with tla.cube():
+    tla.trace_start(tla.pipes.CUBE, 2)
+    tla.mmad(acc, lhs, rhs, init_c=True)
+    tla.trace_end(tla.pipes.CUBE, 2)
+```
+
+---
+
+## `tla.trace_end`
+
+**Source:** [`catlass.core_api.trace_end`](../../../../catlass/core_api.py)
+
+Description:
+
+End the interval opened by `tla.trace_start`. An all-pipe barrier precedes and follows the end marker.
+
+Prototype:
+
+```python
+tla.trace_end(pipe: PipeLike | int = tla.pipes.SCALAR, apid: int | None = None) -> None
+```
+
+Parameters:
+
+- `pipe` and `apid` must match the start marker on the same core.
+- Use `tla.trace_end(apid)` for `SCALAR` or `tla.trace_end(pipe, apid)` to select a pipe.
+
+Constraints:
+
+- Pair the markers on every execution path. The compiler checks the emitted marker order on each core.
+- In a MIX kernel, only `SCALAR` and `MTE2` are valid outside `tla.cube()` and `tla.vector()`.
+- Place trace markers outside `tla.vec.func()` in both SIMD and SIMT modes.
+
+Example:
+
+```python
+with tla.cube():
+    tla.trace_start(0)
+    tla.mmad(acc, lhs, rhs, init_c=True)
+    tla.trace_end(0)
 ```

@@ -1,0 +1,65 @@
+// RUN: %python %S/Inputs/trace.py > %t.mlir
+// RUN: %tla_compile %t.mlir -o %t.out --mlir-print-ir-after=tla-lower-profiling 2>&1 | %filecheck %s --implicit-check-not=tla.trace_
+// RUN: %filecheck %s --check-prefix=CALL < %t.out
+
+// The scalar marker uses the builtin when available, or a scalar bitcode helper.
+// CHECK-LABEL: func.func @mixed_trace_mix_aic
+// CHECK: %[[START:.*]] = arith.constant 1024 : i32
+// CHECK-NEXT: hivm.hir.pipe_barrier[<PIPE_ALL>]
+// CHECK-NEXT: hivm.hir.custom
+// CHECK-SAME: #hivm.inline_mode<always_inline>
+// CHECK-SAME: #hivm.pipe<PIPE_S>
+// CHECK-SAME: #hivm.tcore_type<{{CUBE_OR_VECTOR|CUBE}}>
+// CHECK-SAME: #hivm.vf_mode<SIMD>
+// CHECK-SAME: "{{__builtin_proton_scope_boundary|tla_trace}}" ins(%[[START]] : i32)
+// CHECK-NEXT: hivm.hir.pipe_barrier[<PIPE_ALL>]
+// CHECK-NEXT: hivm.hir.pipe_barrier[<PIPE_M>]
+// CHECK-NEXT: %[[END:.*]] = arith.constant 3072 : i32
+// CHECK-NEXT: hivm.hir.pipe_barrier[<PIPE_ALL>]
+// CHECK-NEXT: hivm.hir.custom
+// CHECK-SAME: #hivm.pipe<PIPE_S>
+// CHECK-SAME: ins(%[[END]] : i32)
+// CHECK-NEXT: hivm.hir.pipe_barrier[<PIPE_ALL>]
+
+// The maximum ID must remain an ordinary trace marker, including its 0xfff end.
+// CHECK: %[[MAXSTART:.*]] = arith.constant 2047 : i32
+// CHECK-NEXT: hivm.hir.pipe_barrier[<PIPE_ALL>]
+// CHECK-NEXT: hivm.hir.custom
+// CHECK-SAME: ins(%[[MAXSTART]] : i32)
+// CHECK-NEXT: hivm.hir.pipe_barrier[<PIPE_ALL>]
+// CHECK-NEXT: %[[MAXEND:.*]] = arith.constant 4095 : i32
+// CHECK-NEXT: hivm.hir.pipe_barrier[<PIPE_ALL>]
+// CHECK-NEXT: hivm.hir.custom
+// CHECK-SAME: symbol = "tla_trace_scalar"
+// CHECK-SAME: "tla_trace" ins(%[[MAXEND]] : i32)
+// CHECK-NEXT: hivm.hir.pipe_barrier[<PIPE_ALL>]
+
+// The vector markers surround the call, outside the outlined SIMD helper.
+// CHECK-LABEL: func.func @mixed_trace_mix_aiv
+// CHECK: %[[VSTART:.*]] = arith.constant 1033 : i32
+// CHECK-NEXT: hivm.hir.pipe_barrier[<PIPE_ALL>]
+// CHECK-NEXT: hivm.hir.custom
+// CHECK-SAME: #hivm.inline_mode<always_inline>
+// CHECK-SAME: #hivm.pipe<PIPE_V>
+// CHECK-SAME: #hivm.tcore_type<VECTOR>
+// CHECK-SAME: #hivm.vf_mode<SIMD>
+// CHECK-SAME: symbol = "tla_trace_vector"
+// CHECK-SAME: "tla_trace" ins(%[[VSTART]] : i32)
+// CHECK-NEXT: hivm.hir.pipe_barrier[<PIPE_ALL>]
+// CHECK: call @[[HELPER:vector_region_[0-9]+]]
+// CHECK: %[[VEND:.*]] = arith.constant 3081 : i32
+// CHECK-NEXT: hivm.hir.pipe_barrier[<PIPE_ALL>]
+// CHECK-NEXT: hivm.hir.custom
+// CHECK-SAME: #hivm.pipe<PIPE_V>
+// CHECK-SAME: "tla_trace" ins(%[[VEND]] : i32)
+// CHECK-NEXT: hivm.hir.pipe_barrier[<PIPE_ALL>]
+// CHECK: func.func private @[[HELPER]]
+// CHECK-NOT: hivm.hir.custom
+// CHECK: ave.hir.vadd
+// CHECK-NOT: hivm.hir.custom
+// CHECK: return
+
+// CALL-LABEL: func.func @mixed_trace_mix_aic
+// CALL-COUNT-4: call @{{proton_scope_boundary|_mlir_ciface_tla_trace_scalar(\.cube)?}}(
+// CALL-LABEL: func.func @mixed_trace_mix_aiv
+// CALL-COUNT-2: call @_mlir_ciface_tla_trace_vector{{(\.vector)?}}(

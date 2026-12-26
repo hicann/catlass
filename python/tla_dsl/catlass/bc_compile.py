@@ -247,6 +247,7 @@ _CACHE_SOURCE_FILES = (
     "Scalar/program_counter.cpp",
     "Scalar/scalar_bit_op.cpp",
     "Scalar/store_bypass_dcache.cpp",
+    "Scalar/trace.cpp",
     "Vector/arange_reg.cpp",
     "Vector/axpy.cpp",
     "Vector/basic_arithmetic.cpp",

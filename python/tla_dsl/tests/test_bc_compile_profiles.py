@@ -53,7 +53,7 @@ def helper_sources():
         ),
         # Shared core-agnostic stubs, compiled once per core type and linked
         # into both meta-op bitcodes (see bc_compile._SHARED_SUBDIRS).
-        "Scalar": ("atomic", "data_sync_barrier", "nop", "program_counter", "scalar_bit_op", "store_bypass_dcache"),
+        "Scalar": ("atomic", "data_sync_barrier", "nop", "program_counter", "scalar_bit_op", "store_bypass_dcache", "trace"),
     }
 
 
@@ -105,7 +105,7 @@ def test_build_variants_preserves_print_order_and_compiles_components_once(
 
     # Link order follows the combined sorted glob: Cube/ < Scalar/ but
     # Scalar/ < Vector/, so the shared stubs land last for aic, first for aiv.
-    shared = "atomic\ndata_sync_barrier\nnop\nprogram_counter\nscalar_bit_op\nstore_bypass_dcache\n"
+    shared = "atomic\ndata_sync_barrier\nnop\nprogram_counter\nscalar_bit_op\nstore_bypass_dcache\ntrace\n"
     vector = sorted(helper_sources["Vector"])
     print_only = {"print_tensor", "printf", "vf_print"}
     assert (cache / "meta_op.aic.c310.bc").read_text() == ("dma\nloadimg2local\nmmad\nsystem_counter\n" + shared)
@@ -147,6 +147,7 @@ def test_build_variants_preserves_print_order_and_compiles_components_once(
         "Scalar/program_counter.cpp",
         "Scalar/scalar_bit_op.cpp",
         "Scalar/store_bypass_dcache.cpp",
+        "Scalar/trace.cpp",
         "Vector/system_counter.cpp",
         "Vector/simt_math.cpp",
         "Vector/simt_fma.cpp",
@@ -281,7 +282,7 @@ def test_force_rebuild_replaces_legacy_aggregate_without_removing_kernel_cache(h
 
     assert (
         legacy_aggregate.read_text()
-        == "dma\nloadimg2local\nmmad\nsystem_counter\natomic\ndata_sync_barrier\nnop\nprogram_counter\nscalar_bit_op\nstore_bypass_dcache\n"
+        == "dma\nloadimg2local\nmmad\nsystem_counter\natomic\ndata_sync_barrier\nnop\nprogram_counter\nscalar_bit_op\nstore_bypass_dcache\ntrace\n"
     )
     assert (cache / "meta_op.aic.print.c310.bc").read_text().startswith("debug_tunnel\ndma\nloadimg2local\n")
     assert not (cache / "stale_component.aic.c310.bc").exists()

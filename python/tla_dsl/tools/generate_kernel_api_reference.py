@@ -610,7 +610,7 @@ DIRECTORY_SECTIONS: list[tuple[str, str]] = [
     ("Resource Management", "On-chip scratch allocation via `allocate`."),
     (
         "Debug APIs",
-        "In-kernel scalar / tensor debug printing and exception termination.",
+        "Print scalars and tensors, terminate a kernel with an exception, collect profiling data, or trace intervals on a pipeline.",
     ),
     (
         "Scopes and Control Flow",

@@ -20654,6 +20654,8 @@ _require_generated("pipe_barrier")
 _require_generated("nop")
 _require_generated("prof_start")
 _require_generated("prof_end")
+_require_generated("trace_start")
+_require_generated("trace_end")
 _require_generated("trap")
 _require_generated("mutex")
 _require_generated("mutex_lock")
@@ -21329,6 +21331,96 @@ def prof_scope(*, loc: mlir_ir.Location | None = None) -> _ProfScope:
     return _ProfScope(loc)
 
 
+@dataclass(frozen=True)
+class _TraceMarker:
+    op_name: str
+    region: str | None
+    pipe: str
+    apid: int
+    loc: mlir_ir.Location | None
+
+
+def _emit_trace(op_name: str, pipe: PipeLike | int, apid: int | None, loc: mlir_ir.Location | None) -> None:
+    _require_frontend_state(op_name)
+    state = _runtime._current_frontend_state()
+    if apid is None:
+        apid, pipe = pipe, _runtime.pipes.SCALAR
+    if isinstance(apid, bool) or not isinstance(apid, int) or not 0 <= apid <= 1023:
+        _op_error(op_name, "apid must be a compile-time Python int in [0, 1023]")
+    if _runtime._has_enclosing_region("vec.func"):
+        mode = "SIMT" if _runtime._in_simt_vec_func() else "SIMD"
+        _op_error(op_name, f"trace markers are unsupported inside a {mode} vector function")
+
+    _require_pipe(op_name, "pipe", pipe, 0)
+    token = str(_token(pipe))
+    region = state.active_regions[0] if state.active_regions else None
+    if token == "all":
+        _op_error(op_name, f"unsupported trace pipe '{token}' in {region or 'kernel'}")
+
+    emit = _tla_ops_gen.trace_start if op_name == "trace_start" else _tla_ops_gen.trace_end
+    emit(_pipe_attr_from_token(token, loc=loc), apid, loc=loc)
+    state.trace_markers.append(_TraceMarker(op_name, region, token, apid, loc))
+
+
+@dsl_user_op
+def trace_start(
+    pipe: PipeLike | int = _runtime.pipes.SCALAR, apid: int | None = None, *, loc: mlir_ir.Location | None = None
+) -> None:
+    """Directory: Debug APIs
+    Description:
+        Start a trace interval on the selected pipe. An all-pipe barrier precedes and follows the start marker.
+
+        Parameters:
+        - `pipe` selects a single pipeline from `tla.pipes` at compile time. `ALL` is invalid.
+        - `apid` is the interval ID, a compile-time Python integer from 0 through 1023.
+        - Use `tla.trace_start(apid)` for `SCALAR` or `tla.trace_start(pipe, apid)` to select a pipe.
+
+        Constraints:
+        - Both cores support `SCALAR` and `MTE2`. Cube also supports `CUBE`, `MTE1` and `FIX`. Vector also supports `VECTOR` and `MTE3`.
+        - An unsupported pipe in a single-core kernel or inside `tla.cube()` or `tla.vector()` causes a compilation error.
+        - In a MIX kernel, only `SCALAR` and `MTE2` are valid outside `tla.cube()` and `tla.vector()`. Place markers for other pipes inside the corresponding core region.
+        - Close the interval with `tla.trace_end` on the same core and pipe before reusing the ID. In MIX kernels, kernel-level and region markers share IDs on each issuing core.
+        - Place trace markers outside `tla.vec.func()` in both SIMD and SIMT modes.
+
+        Example:
+        ```python
+        with tla.cube():
+            tla.trace_start(tla.pipes.CUBE, 2)
+            tla.mmad(acc, lhs, rhs, init_c=True)
+            tla.trace_end(tla.pipes.CUBE, 2)
+        ```
+    """
+    _emit_trace("trace_start", pipe, apid, loc)
+
+
+@dsl_user_op
+def trace_end(
+    pipe: PipeLike | int = _runtime.pipes.SCALAR, apid: int | None = None, *, loc: mlir_ir.Location | None = None
+) -> None:
+    """Directory: Debug APIs
+    Description:
+        End the interval opened by `tla.trace_start`. An all-pipe barrier precedes and follows the end marker.
+
+        Parameters:
+        - `pipe` and `apid` must match the start marker on the same core.
+        - Use `tla.trace_end(apid)` for `SCALAR` or `tla.trace_end(pipe, apid)` to select a pipe.
+
+        Constraints:
+        - Pair the markers on every execution path. The compiler checks the emitted marker order on each core.
+        - In a MIX kernel, only `SCALAR` and `MTE2` are valid outside `tla.cube()` and `tla.vector()`.
+        - Place trace markers outside `tla.vec.func()` in both SIMD and SIMT modes.
+
+        Example:
+        ```python
+        with tla.cube():
+            tla.trace_start(0)
+            tla.mmad(acc, lhs, rhs, init_c=True)
+            tla.trace_end(0)
+        ```
+    """
+    _emit_trace("trace_end", pipe, apid, loc)
+
+
 __all__ = [
     "TlaCoreAPIError",
     "ceil_div",
@@ -21359,6 +21451,8 @@ __all__ = [
     "prof_start",
     "prof_end",
     "prof_scope",
+    "trace_start",
+    "trace_end",
     "local_mem_bar",
     "data_sync_barrier",
     "mutex",
