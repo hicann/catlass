@@ -45,7 +45,7 @@
 | [**`basic_matmul.py`**](basic_matmul.py) | 基础矩阵乘示例，支持动态场景，含双缓冲优化，是其他变体的基准版本。 |
 | [**`basic_matmul_atomic_add.py`**](basic_matmul_atomic_add.py) | 启用原子加的矩阵乘示例，每个 tile 块计算后立刻搬移，在 GM 上进行累加，`DTYPE_C` 固定为累加类型（即 `tla.Float32`）。 |
 | [**`basic_matmul_auto_sync.py`**](basic_matmul_auto_sync.py) | 使用 `@tla.kernel(auto_sync="v0")` 自动插入核内 mutex 的独立端到端用例，覆盖 MMAD/FIX unit flag 协议，无需手动插入同步。 |
-| [**`basic_matmul_bias.py`**](basic_matmul_bias.py) | 带偏置项的矩阵乘示例，bias 经 `L1 → biasbuf` 通道加载，bias 类型与 Cube 累加类型一致，为 i32 或 f32。 |
+| [**`basic_matmul_bias.py`**](basic_matmul_bias.py) | 带可选偏置项的矩阵乘示例，启用 `--bias` 时 bias 经 `L1 -> biasbuf` 通道加载，bias 类型与 Cube 累加类型一致，为 i32 或 f32。 |
 | [**`basic_matmul_fixpipe_per_channel.py`**](basic_matmul_fixpipe_per_channel.py) | 带随路量化的矩阵乘（`per-channel`）量化示例，按输出通道应用 `u64` 量化参数，支持随路 ReLU。 |
 | [**`basic_matmul_fixpipe_per_tensor.py`**](basic_matmul_fixpipe_per_tensor.py) | 带随路量化的矩阵乘（`per-tensor`）量化示例，使用标量 `quant_scale`/`quant_offset`，支持随路 ReLU。 |
 | [**`basic_matmul_gemv.py`**](basic_matmul_gemv.py) | GEMV 示例（`m = 1`）：`tla.mmad` 按 `lhs` 的 layout 选择模式，rank-1 `VectorLayout` 的 A 走 `GM → L1 → L0A` 扁平搬运，B 的 L0B 仍为 `nZ`，结果按 `RowMajor` 写出。 |
@@ -67,11 +67,11 @@
 | `c_tensor`        | Output | `(m,n)` | `f16/bf16/f32/i32` | 矩阵乘结果，layout支持`RowMajor`（默认）和`ColumnMajor` |
 
 
-针对 [`basic_matmul_bias`](basic_matmul_bias.py) ，带偏置参数：
+针对 [`basic_matmul_bias`](basic_matmul_bias.py) ，带可选偏置参数：
 
 | 参数       | 属性 |shape|dtype| 说明                                                             |
 | ---------- | ------ | --------|---------|----------------------------------------------- |
-| `bias_tensor`        | Input  | `(n,)` | `f32`/`i32` | 偏置项，layout固定为`VectorLayout`  |
+| `bias_tensor`        | Input(Optional)  | `(n,)` | `f32`/`i32` | 可选偏置项，启用 `--bias` 时经 `GM -> L1 -> biasbuf` 参与首个 MMAD，未启用时走普通 MMAD 路径；layout 固定为 `VectorLayout`  |
 
 针对 [`basic_matmul_fixpipe_per_channel`](basic_matmul_fixpipe_per_channel.py) 及 [`basic_matmul_fixpipe_per_tensor`](basic_matmul_fixpipe_per_tensor.py) ，带量化参数：
 
@@ -171,7 +171,9 @@ basic_matmul.py [-h] [--device DEVICE] [--m M] [--n N] [--k K]
 | `--block-num`                               | `-1`                                        | 启用的核数，`-1` 表示自动探测可用核数（满核）。                                               |
 
 说明：
-- [`basic_matmul_bias`](basic_matmul_bias.py) 不包含 `--layout-a`/`--layout-b`/`--layout-c`/`--dtype-c`/`--relu-enable`；A/B/C 固定 RowMajor。
+
+- [`basic_matmul_bias`](basic_matmul_bias.py) 不包含 `--layout-a`/`--layout-b`/`--layout-c`/`--dtype-c`/`--relu-enable`；A/B/C 固定 RowMajor。额外提供：
+  - `--bias`：是否启用 `(n,)` 的偏置项，不传入时走普通 MMAD 路径。
 - [`basic_matmul_fixpipe_per_channel`](basic_matmul_fixpipe_per_channel.py) 及 [`basic_matmul_fixpipe_per_tensor`](basic_matmul_fixpipe_per_tensor.py) 额外提供：
   - `--dtype-ab {f32,i8}`：A/B 共用一种数据类型。
   - `--dtype-c`：取值随 `--dtype-ab` 变化；`f32` 输入可选 `f32/f16/bf16/i8/u8`，per-tensor 路径另支持 `f8e4m3fn` 和 `hif8`。`i8` 输入可选 `f16/bf16/i8/u8`。
@@ -201,6 +203,9 @@ python examples/python/tla_dsl/tla/kernel/matmul/basic_mmad/basic_matmul.py \
   --m 256 --n 512 --k 128 \
   --layout-a row --layout-b col \
   --dtype-a f16 --dtype-b f16 --dtype-c f16
+
+# 带偏置项的矩阵乘（启用 --bias）
+python examples/python/tla_dsl/tla/kernel/matmul/basic_mmad/basic_matmul_bias.py --bias
 ```
 
 执行测试后，预期输出：
@@ -328,7 +333,7 @@ def kernel_func(...):
 
 **文件**：[`basic_matmul_bias.py`](./basic_matmul_bias.py)
 
-带偏置项的基础矩阵乘示例，bias 为形如 `(n,)` 的一维向量，经 `GM → L1 → biasbuf` 通道加载。bias 的数据类型跟随累加类型：浮点路由下为 `f32`，i8 路由下为 `i32`。
+带可选偏置项的基础矩阵乘示例。启用 `--bias` 时，bias 为形如 `(n,)` 的一维向量，经 `GM -> L1 -> biasbuf` 通道加载；bias 的数据类型跟随累加类型：浮点路由下为 `f32`，i8 路由下为 `i32`。未启用 `--bias` 时 `gm_bias` 为 `None`，跳过 bias 相关分配、同步与 MMAD 参数，走普通 MMAD 路径。
 
 在计算时，先加载当前 AIC 核所需要的 bias，并在 `init_c=True` 的首个 MMAD 中参与累加。关键代码如下：
 

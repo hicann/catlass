@@ -10,9 +10,10 @@
 
 """Basic MMAD with bias (flag sync): Kernel + Host in one file.
 
-Dynamic GM; mnk/dtype from CLI, while A/B/C stay RowMajor. ``gm_bias`` is a
-required operand: the bias (1 x N) travels GM -> L1 -> biasbuf and is consumed
-by the first MMAD of every block through ``tla.mmad(..., bias=...)``.
+Dynamic GM; mnk/dtype from CLI, while A/B/C stay RowMajor. ``gm_bias`` is an
+optional operand: when present the bias (1 x N) travels GM -> L1 -> biasbuf and
+is consumed by the first MMAD of every block through ``tla.mmad(..., bias=...)``;
+when it is None the kernel uses the plain MMAD path. ``--bias`` enables it.
 
 Operand dtypes are f16, bf16, f32, i8 and hif8, chosen independently per side.
 The output is i32 for the integer route (i8 x i8) and f32 for every other one,
@@ -43,7 +44,7 @@ from helpers import TilingParams  # noqa: E402
 def basic_mmad_bias_kernel(
     gm_a: tla.Tensor,
     gm_b: tla.Tensor,
-    gm_bias: tla.Tensor,
+    gm_bias: tla.Tensor | None,
     gm_c: tla.Tensor,
     _tiling: tla.Constexpr[TilingParams],
     acc_is_int: tla.Constexpr[bool],
@@ -53,6 +54,7 @@ def basic_mmad_bias_kernel(
 
     dtype_a = gm_a.ptr.dtype
     dtype_b = gm_b.ptr.dtype
+    has_bias = tla.const_expr(gm_bias is not None)
 
     m = gm_a.origin_shape[0]
     n = gm_b.origin_shape[1]
@@ -71,10 +73,15 @@ def basic_mmad_bias_kernel(
     l0b0_available = tla.flag("l0b0_available", tla.pipes.CUBE, tla.pipes.MTE1)
     l0b1_available = tla.flag("l0b1_available", tla.pipes.CUBE, tla.pipes.MTE1)
     l0_ab_data_ready = tla.flag("l0_ab_data_ready", tla.pipes.MTE1, tla.pipes.CUBE)
-    # Bias pipeline: GM -> L1 (MTE2), L1 -> biasbuf (MTE1), biasbuf consumed by CUBE.
-    l1_bias_data_ready = tla.flag("l1_bias_data_ready", tla.pipes.MTE2, tla.pipes.MTE1)
-    l1_bias_available = tla.flag("l1_bias_available", tla.pipes.MTE1, tla.pipes.MTE2)
-    l0_bias_available = tla.flag("l0_bias_available", tla.pipes.CUBE, tla.pipes.MTE1)
+    if tla.const_expr(has_bias):
+        # Bias pipeline: GM -> L1 (MTE2), L1 -> biasbuf (MTE1), biasbuf consumed by CUBE.
+        l1_bias_data_ready = tla.flag("l1_bias_data_ready", tla.pipes.MTE2, tla.pipes.MTE1)
+        l1_bias_available = tla.flag("l1_bias_available", tla.pipes.MTE1, tla.pipes.MTE2)
+        l0_bias_available = tla.flag("l0_bias_available", tla.pipes.CUBE, tla.pipes.MTE1)
+    else:
+        l1_bias_data_ready = None
+        l1_bias_available = None
+        l0_bias_available = None
 
     l1a0_ptr = tla.allocate(_tiling.l1_tm * _tiling.l1_tk, dtype_a, tla.AddressSpace.l1, 512)
     l1a1_ptr = tla.allocate(_tiling.l1_tm * _tiling.l1_tk, dtype_a, tla.AddressSpace.l1, 512)
@@ -88,11 +95,15 @@ def basic_mmad_bias_kernel(
 
     # Integer route: an i8 x i8 MMAD accumulates into an i32 L0C, not fp32.
     acc_dtype = tla.Int32 if acc_is_int else tla.Float32
-    # The bias buffer mirrors the accumulator: f32 alongside fp32 accumulation,
-    # i32 alongside the integer MMAD route.
-    bias_dtype = tla.Int32 if acc_is_int else tla.Float32
-    l1_bias_ptr = tla.allocate(_tiling.l1_tn, bias_dtype, tla.AddressSpace.l1, 512)
-    l0_bias_ptr = tla.allocate(_tiling.l0_tn, bias_dtype, tla.AddressSpace.biasbuf, 512)
+    if tla.const_expr(has_bias):
+        # The bias buffer mirrors the accumulator: f32 alongside fp32 accumulation,
+        # i32 alongside the integer MMAD route.
+        bias_dtype = tla.Int32 if acc_is_int else tla.Float32
+        l1_bias_ptr = tla.allocate(_tiling.l1_tn, bias_dtype, tla.AddressSpace.l1, 512)
+        l0_bias_ptr = tla.allocate(_tiling.l0_tn, bias_dtype, tla.AddressSpace.biasbuf, 512)
+    else:
+        l1_bias_ptr = None
+        l0_bias_ptr = None
     l0c_ptr = tla.allocate(_tiling.l0_tm * _tiling.l0_tn, acc_dtype, tla.AddressSpace.l0c, 1024)
 
     grid_m = (m + _tiling.l1_tm - 1) // _tiling.l1_tm
@@ -108,8 +119,9 @@ def basic_mmad_bias_kernel(
         tla.set_flag(l0a1_available)
         tla.set_flag(l0b0_available)
         tla.set_flag(l0b1_available)
-        tla.set_flag(l1_bias_available)
-        tla.set_flag(l0_bias_available)
+        if tla.const_expr(has_bias):
+            tla.set_flag(l1_bias_available)
+            tla.set_flag(l0_bias_available)
 
         runtime_zero = tla.as_numeric(0)
         l1_buf_idx = runtime_zero
@@ -127,24 +139,26 @@ def basic_mmad_bias_kernel(
                 tla.make_coord(block_row, block_col),
             )
             # Bias is 1 x N; take the N-column slice owned by this MN block.
-            gm_bias_by_core = tla.tile_view(gm_bias, tla.make_shape(_tiling.l1_tn), tla.make_coord(block_col))
+            if tla.const_expr(has_bias):
+                gm_bias_by_core = tla.tile_view(gm_bias, tla.make_shape(_tiling.l1_tn), tla.make_coord(block_col))
 
             k_block = gm_a_by_core.origin_shape[1]
             k_l1_count = (k_block + _tiling.l1_tk - 1) // _tiling.l1_tk
             k_l1_range = tla.range(c0, k_l1_count, c1)
 
             l0_c = tla.make_tensor_like(l0c_ptr, gm_c_by_core)
-            # The bias tile is one continuous 1-D run, so it is tagged VectorLayout --
-            # the tag that matches `tla::detail::isVector` on the device side.
-            l1_bias = tla.make_tensor_like(l1_bias_ptr, gm_bias_by_core, tla.arch.VectorLayout)
-            l0_bias = tla.make_tensor_like(l0_bias_ptr, l1_bias, tla.arch.VectorLayout)
+            if tla.const_expr(has_bias):
+                # The bias tile is one continuous 1-D run, so it is tagged VectorLayout --
+                # the tag that matches `tla::detail::isVector` on the device side.
+                l1_bias = tla.make_tensor_like(l1_bias_ptr, gm_bias_by_core, tla.arch.VectorLayout)
+                l0_bias = tla.make_tensor_like(l0_bias_ptr, l1_bias, tla.arch.VectorLayout)
 
-            # Bias is block-resident: reload the slice for this block's columns
-            # before the K loop. The single L1 slot is reused across blocks, so
-            # wait until the previous block's L1 -> biasbuf moved off it.
-            tla.wait_flag(l1_bias_available)
-            tla.copy(l1_bias, gm_bias_by_core)
-            tla.set_flag(l1_bias_data_ready)
+                # Bias is block-resident: reload the slice for this block's columns
+                # before the K loop. The single L1 slot is reused across blocks, so
+                # wait until the previous block's L1 -> biasbuf moved off it.
+                tla.wait_flag(l1_bias_available)
+                tla.copy(l1_bias, gm_bias_by_core)
+                tla.set_flag(l1_bias_data_ready)
 
             for k_l1 in k_l1_range:
                 gm_a_by_l1 = tla.tile_view(
@@ -232,30 +246,34 @@ def basic_mmad_bias_kernel(
 
                     init_c = True if k_l1 == 0 and k_l0 == 0 else False
 
-                    # L1 -> biasbuf once per block, right before the first MMAD
-                    # that consumes it. The MTE1_MTE2 release lets the next
-                    # block reload L1 bias as soon as this copy is done; the
-                    # M_MTE1 release comes after the MMAD below.
-                    if init_c:
-                        tla.wait_flag(l1_bias_data_ready)
-                        tla.wait_flag(l0_bias_available)
-                        tla.copy(l0_bias, l1_bias)
-                        tla.set_flag(l1_bias_available)
+                    if tla.const_expr(has_bias):
+                        # L1 -> biasbuf once per block, right before the first MMAD
+                        # that consumes it. The MTE1_MTE2 release lets the next
+                        # block reload L1 bias as soon as this copy is done; the
+                        # M_MTE1 release comes after the MMAD below.
+                        if init_c:
+                            tla.wait_flag(l1_bias_data_ready)
+                            tla.wait_flag(l0_bias_available)
+                            tla.copy(l0_bias, l1_bias)
+                            tla.set_flag(l1_bias_available)
 
                     tla.set_flag(l0_ab_data_ready)
                     tla.wait_flag(l0_ab_data_ready)
 
                     unit_flag = 0b11 if (k_l1 == k_l1_count - 1) and (k_l0 == k_l0_count - 1) else 0b10
-                    if init_c:
-                        tla.mmad(
-                            l0_c,
-                            l0_a,
-                            l0_b,
-                            init_c=init_c,
-                            unit_flag=unit_flag,
-                            bias=l0_bias,
-                        )
-                        tla.set_flag(l0_bias_available)
+                    if tla.const_expr(has_bias):
+                        if init_c:
+                            tla.mmad(
+                                l0_c,
+                                l0_a,
+                                l0_b,
+                                init_c=init_c,
+                                unit_flag=unit_flag,
+                                bias=l0_bias,
+                            )
+                            tla.set_flag(l0_bias_available)
+                        else:
+                            tla.mmad(l0_c, l0_a, l0_b, init_c=init_c, unit_flag=unit_flag)
                     else:
                         tla.mmad(l0_c, l0_a, l0_b, init_c=init_c, unit_flag=unit_flag)
                     if l0_buf_idx == c0:
@@ -281,8 +299,9 @@ def basic_mmad_bias_kernel(
         tla.wait_flag(l0a1_available)
         tla.wait_flag(l0b0_available)
         tla.wait_flag(l0b1_available)
-        tla.wait_flag(l1_bias_available)
-        tla.wait_flag(l0_bias_available)
+        if tla.const_expr(has_bias):
+            tla.wait_flag(l1_bias_available)
+            tla.wait_flag(l0_bias_available)
 
 
 # torch cannot export hif8 over DLPack, so hif8 buffers go through
@@ -364,24 +383,31 @@ def run(args: argparse.Namespace) -> int:
         a = torch.randint(-8, 8, (args.m, args.k), dtype=dtype_a, device="cpu")
         b = torch.randint(-8, 8, (args.k, args.n), dtype=dtype_b, device="cpu")
         # The bias follows the accumulator: i32 alongside the integer route.
-        bias = torch.randint(-8, 8, (args.n,), dtype=torch.int32, device="cpu")
+        bias = torch.randint(-8, 8, (args.n,), dtype=torch.int32, device="cpu") if args.bias else None
         # Small magnitudes keep the exact int32 product inside float64.
-        ref = a.to(torch.int32) @ b.to(torch.int32) + bias
+        ref = a.to(torch.int32) @ b.to(torch.int32)
+        if bias is not None:
+            ref = ref + bias
     elif is_hif8_route:
         if args.dtype_b != "hif8":
             raise SystemExit("the HF8 route requires --dtype-a hif8 --dtype-b hif8")
         # Fixed dense codes 8..15 (1.0..1.875) keep every product positive and
-        # the golden around 1e3; the fixed non-zero bias stays a measurable
-        # signal at the shared f32 tolerance, so a missing bias fold fails.
+        # the golden around 1e3; when --bias is on, the fixed non-zero bias
+        # stays a measurable signal at the shared f32 tolerance, so a missing
+        # bias fold fails.
         a = (torch.arange(args.m * args.k, dtype=torch.int64) % 8 + 8).reshape(args.m, args.k).to(torch.uint8)
         b = (torch.arange(args.k * args.n, dtype=torch.int64) % 8 + 8).reshape(args.k, args.n).to(torch.uint8)
-        bias = torch.linspace(0.5, 5.0, args.n)
-        ref = (_decode_hif8(a) @ _decode_hif8(b)).float() + bias
+        bias = torch.linspace(0.5, 5.0, args.n) if args.bias else None
+        ref = (_decode_hif8(a) @ _decode_hif8(b)).float()
+        if bias is not None:
+            ref = ref + bias
     else:
         a = torch.rand(args.m, args.k, dtype=dtype_a, device="cpu") * 10.0 - 5.0
         b = torch.rand(args.k, args.n, dtype=dtype_b, device="cpu") * 10.0 - 5.0
-        bias = torch.rand(args.n, dtype=torch.float32, device="cpu") * 10.0 - 5.0
-        ref = a.float() @ b.float() + bias
+        bias = torch.rand(args.n, dtype=torch.float32, device="cpu") * 10.0 - 5.0 if args.bias else None
+        ref = a.float() @ b.float()
+        if bias is not None:
+            ref = ref + bias
 
     # The accumulator starts non-zero on purpose: the first MMAD of each block
     # takes init_c=True, which is what folds the bias in and discards this
@@ -395,20 +421,25 @@ def run(args: argparse.Namespace) -> int:
     a = a.contiguous().npu()
     b = b.contiguous().npu()
     c = c.contiguous().npu()
-    # Bias is a 1 x N row vector; it stays Vector whatever A/B/C do.
-    bias = bias.contiguous().npu()
     # hif8 cannot cross DLPack as itself, so those buffers go over as bytes with
     # create_tla_tensor's element_type telling the kernel what they hold.
     a_tensor = create_tla_tensor(a, "row", _ELEMENT_TYPE_OVERRIDES.get(args.dtype_a))
     b_tensor = create_tla_tensor(b, "row", _ELEMENT_TYPE_OVERRIDES.get(args.dtype_b))
-    bias_tensor = create_tla_tensor(bias, "vector")
+    if bias is None:
+        bias_tensor = None
+    else:
+        # Bias is a 1 x N row vector; it stays Vector whatever A/B/C do.
+        bias_tensor = create_tla_tensor(bias.contiguous().npu(), "vector")
     c_tensor = create_tla_tensor(c, "row")
 
+    # gm_bias is an optional ABI slot: compile and launch must make the same
+    # choice. When compile receives None, launch must pass None explicitly;
+    # omitting the argument changes the logical argument count.
     artifact = tla.compile(
         basic_mmad_bias_kernel,
         a_tensor,
         b_tensor,
-        bias_tensor,
+        bias_tensor,  # TlaTensor or None
         c_tensor,
         TilingParams(
             l1_tm=32 if is_hif8_route else 128,
@@ -423,7 +454,13 @@ def run(args: argparse.Namespace) -> int:
         options="--npu-arch 3510",
     )
     block_num = get_block_num(args.block_num, args.device, kind="cube")
-    artifact(a_tensor, b_tensor, bias_tensor, c_tensor, block_num=block_num)
+    artifact(
+        a_tensor,
+        b_tensor,
+        bias_tensor,  # TlaTensor or None, must be same type as the arg in `tla.compile`
+        c_tensor,
+        block_num=block_num,
+    )
     torch.npu.synchronize()
 
     result = c.detach().cpu()
@@ -443,7 +480,7 @@ def run(args: argparse.Namespace) -> int:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Basic MMAD with bias, dynamic GM.")
+    parser = argparse.ArgumentParser(description="Basic MMAD with optional bias, dynamic GM.")
     parser.add_argument("--device", type=int, default=0)
     parser.add_argument("--m", type=int, default=256)
     parser.add_argument("--n", type=int, default=512)
@@ -453,6 +490,7 @@ def main() -> int:
     # output follows from them: i8 x i8 writes i32, everything else writes f32.
     parser.add_argument("--dtype-a", choices=_DTYPE_CHOICES, default="f16")
     parser.add_argument("--dtype-b", choices=_DTYPE_CHOICES, default="f16")
+    parser.add_argument("--bias", action="store_true")
     parser.add_argument("--block-num", type=int, default=-1)
     return run(parser.parse_args())
 

@@ -55,8 +55,8 @@
 # examples/python/tla_dsl/tla/kernel/matmul/multi_core_splitk_matmul (multi_core_splitk_matmul.py,
 # tail_multi_core_splitk_matmul.py).
 # examples/python/tla_dsl/tla/kernel/matmul/basic_mmad_streamk (basic_mmad_streamk.py).
-# examples/python/tla_dsl/tla/kernel/matmul/mx_mmad (mx_matmul_bias.py: microscaling
-# matmul with a 1 x N fp32 bias staged GM -> L1 -> biasbuf, consumed by the first
+# examples/python/tla_dsl/tla/kernel/matmul/mx_mmad (mx_matmul.py: microscaling
+# matmul, optional 1 x N fp32 bias staged GM -> L1 -> biasbuf, consumed by the first
 # mmad_mx of each block; fp8 and fp4 operand formats).
 # examples/python/tla_dsl/tla/kernel/matmul/batched_matmul (batched_matmul.py).
 # examples/python/tla_dsl/tla/kernel/gmm/grouped_matmul_slice_m (grouped_matmul_slice_m.py).
@@ -112,7 +112,6 @@ BASIC_MMAD_L0C2L1_FIXPIPE_PER_TENSOR_REL="tla/kernel/matmul/basic_mmad/basic_mat
 BASIC_MMAD_L0C2L1_FIXPIPE_PER_CHANNEL_REL="tla/kernel/matmul/basic_mmad/basic_matmul_l0c2l1_fixpipe_per_channel.py"
 BASIC_MMAD_BIAS_REL="tla/kernel/matmul/basic_mmad/basic_matmul_bias.py"
 BASIC_MMAD_GEMV_REL="tla/kernel/matmul/basic_mmad/basic_matmul_gemv.py"
-MX_MMAD_BIAS_REL="tla/kernel/matmul/mx_mmad/mx_matmul_bias.py"
 BASIC_MMAD_FIXPIPE_PER_TENSOR_REL="tla/kernel/matmul/basic_mmad/basic_matmul_fixpipe_per_tensor.py"
 BASIC_MMAD_FIXPIPE_PER_CHANNEL_REL="tla/kernel/matmul/basic_mmad/basic_matmul_fixpipe_per_channel.py"
 BASIC_SYRK_REL="tla/kernel/matmul/basic_syrk/basic_syrk.py"
@@ -199,8 +198,9 @@ Run end-to-end validation for:
   - basic_mmad (full flag-sync mnk/layout/dtype matrix; prepacked-operand coverage through
     --layout-a zN / --layout-b nZ, alone and mixed with the ND2NZ layouts, across
     f16/bf16/f32/i8/fp8; representative manual and automatic mutex cases; atomic-add coverage
-    for each supported input dtype; bias (1 x N) via L1 -> biasbuf for the fp16 x fp16 -> fp16
-    and i8 x i8 -> i32 routes; gemv (m = 1 with a rank-1 VectorLayout lhs) across f32/f16/i8/fp8,
+    for each supported input dtype; basic_matmul_bias with an optional 1 x N bias via --bias
+    and L1 -> biasbuf on the f16/bf16/f32/i8/hif8 routes, plus the gm_bias=None path;
+    gemv (m = 1 with a rank-1 VectorLayout lhs) across f32/f16/i8/fp8,
     plus a K tail inside one L0 tile and an N tail across the block grid)
   - basic_mmad_ptr (basic_mmad_ptr.py)
   - basic_mmad_l0c2l1 (basic_matmul_l0c2l1.py: cube-only E=(A@B)@D with L0C->L1 staging;
@@ -209,9 +209,10 @@ Run end-to-end validation for:
   - basic_syrk (fp16/bf16 input, fp32 output, aligned/tail shapes, K<=4096,
     single/automatic core count; batched UB-transpose mirror, polynomial epilogue
     with and without a residual, explicit and automatic split-K)
-  - mx_mmad_bias (mx_matmul_bias.py: microscaling matmul with a 1 x N fp32 bias carried
-    GM -> L1 -> biasbuf and consumed by the first mmad_mx of each block; fp8 across all
-    four operand/scale layouts and both fp4 encodings, regular and unaligned shapes)
+  - mx_mmad (mx_matmul.py: microscaling matmul; fp8 across all four operand/scale
+    layouts and both fp4 encodings, regular and unaligned shapes; optional 1 x N fp32
+    bias via --bias, covered by one fp8 and one fp4 case on row/col, bias carried
+    GM -> L1 -> biasbuf and consumed by the first mmad_mx of each block)
   - basic_vadd (basic_vadd.py with per-dtype CLI invocations, plus mutex variants)
   - extern_op (extern_vecadd.py and extern_dual_core.py)
   - basic_mixed (basic_mixed.py with dynamic GM mnk list, including --use-mutex; basic_mixed_ub2l1.py,
@@ -475,10 +476,6 @@ if [[ ! -f "${EXAMPLES_DIR}/${BASIC_MMAD_BIAS_REL}" ]]; then
 fi
 if [[ ! -f "${EXAMPLES_DIR}/${BASIC_MMAD_GEMV_REL}" ]]; then
     echo "error: missing ${BASIC_MMAD_GEMV_REL} under ${EXAMPLES_DIR}" >&2
-    exit 1
-fi
-if [[ ! -f "${EXAMPLES_DIR}/${MX_MMAD_BIAS_REL}" ]]; then
-    echo "error: missing ${MX_MMAD_BIAS_REL} under ${EXAMPLES_DIR}" >&2
     exit 1
 fi
 if [[ ! -f "${EXAMPLES_DIR}/${BASIC_MMAD_FIXPIPE_PER_TENSOR_REL}" ]]; then

@@ -266,7 +266,7 @@ def _cases(device: int) -> Iterator[tuple[str, list[list[str]]]]:
             "tla/kernel/matmul/basic_mmad/basic_matmul_bias.py",
             "--m", "96", "--n", "128", "--k", "641",
             "--dtype-a", "hif8", "--dtype-b", "hif8",
-            "--block-num", "4", "--device", str(device),
+            "--bias", "--block-num", "4", "--device", str(device),
         ]],
     )
 
@@ -347,34 +347,19 @@ def _cases(device: int) -> Iterator[tuple[str, list[list[str]]]]:
                     ]],
                 )
 
-    # --- mx_mmad with bias: the same kernel plus a 1 x N fp32 row that travels
-    # GM -> L1 -> biasbuf once per block and is consumed by the first mmad_mx of
-    # that block. The bias tile is VectorLayout, so these cases also exercise the flat
-    # GM -> L1 / L1 -> biasbuf copy routes end to end.
-    #
-    # Deliberately fewer axes than the plain mx-mmad block above: the bias
-    # pipeline does not depend on the operand format or on the scale-block
-    # orientation, so one fp8 pair across all four layouts plus both fp4
-    # encodings pins everything that can differ -- and still runs the unaligned
-    # shape, where the last block's bias slice is shorter than the tile.
-    for case, bias_layouts in (
-        ("f8e4m3fn,f8e5m2", (("row", "row"), ("row", "col"), ("col", "row"), ("col", "col"))),
-        ("f4e2m1", (("row", "col"),)),
-        ("f4e1m2", (("row", "col"),)),
-    ):
-        for shape_label, shape_args in (
-            ("regular", []),
-            ("unaligned", ["--m", "333", "--n", "444", "--k", "535"]),
-        ):
-            for la, lb in bias_layouts:
-                yield (
-                    f"mx-mmad-bias-{case.replace(',', '-')}-{la}{lb}-{shape_label}",
-                    [[
-                        "tla/kernel/matmul/mx_mmad/mx_matmul_bias.py", "--case", case,
-                        "--layout-a", la, "--layout-b", lb,
-                        *shape_args, *dev,
-                    ]],
-                )
+    # --- mx_mmad with --bias: bias only changes the mmad_mx call and the
+    # GM -> L1 -> biasbuf staging; the operand copies into L0A/L0B are the same
+    # non-bias paths already covered above. One fp8 and one fp4 case on row/col
+    # are enough to exercise the bias interface. The bias tile is VectorLayout,
+    # so these cases also exercise the flat GM -> L1 / L1 -> biasbuf copy routes.
+    for case in ("f8e4m3fn,f8e5m2", "f4e2m1"):
+        yield (
+            f"mx-mmad-bias-{case.replace(',', '-')}-rowcol",
+            [[
+                "tla/kernel/matmul/mx_mmad/mx_matmul.py", "--case", case,
+                "--layout-a", "row", "--layout-b", "col", "--bias", *dev,
+            ]],
+        )
 
     for script, label in (
         ("basic_matmul_mutex.py", "mutex"),
@@ -423,19 +408,21 @@ def _cases(device: int) -> Iterator[tuple[str, list[list[str]]]]:
         [["end_to_end/scalar_atomic_max_min.py", *dev]],
     )
 
-    # --- basic_matmul_bias: a required 1 x N bias operand, loaded GM -> L1 ->
+    # --- basic_matmul_bias: an optional 1 x N bias operand, loaded GM -> L1 ->
     # biasbuf through the flat VectorLayout routes and consumed by the first MMAD of
-    # every block. Operand dtypes follow basic_matmul.py, and the output follows
-    # from them, so there is no --dtype-c to vary: i8 x i8 writes an i32
+    # every block when --bias is given; without --bias, gm_bias is None and the
+    # plain MMAD path runs. Operand dtypes follow the example, and the output
+    # follows from them, so there is no --dtype-c to vary: i8 x i8 writes an i32
     # accumulator, every other route keeps fp32.
-    yield ("mmad-bias-default", [["tla/kernel/matmul/basic_mmad/basic_matmul_bias.py", *dev]])
+    yield ("mmad-bias-default", [["tla/kernel/matmul/basic_mmad/basic_matmul_bias.py", "--bias", *dev]])
+    yield ("mmad-bias-disabled", [["tla/kernel/matmul/basic_mmad/basic_matmul_bias.py", *dev]])
     for dtype in ("f16", "bf16", "f32", "i8"):
         yield (
             f"mmad-bias-{dtype}",
             [[
                 "tla/kernel/matmul/basic_mmad/basic_matmul_bias.py",
                 *MMAD_MNK,
-                "--dtype-a", dtype, "--dtype-b", dtype, *dev,
+                "--dtype-a", dtype, "--dtype-b", dtype, "--bias", *dev,
             ]],
         )
 

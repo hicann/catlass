@@ -2,17 +2,17 @@
 
 ## Description
 
-- Function: performs MX (microscaling) matrix multiplication, in which every 32 elements along the k axis share one E8M0 power-of-two scaling factor.
+- Function: performs MX (microscaling) matrix multiplication, in which every 32 elements along the k axis share one E8M0 power-of-two scaling factor. An optional bias term is supported.
 - Formula:
 
   $$
     \begin{aligned}
     C &= A \times B \\
-    C_{i,j} &= \Sigma_{k} (A_{i,k} s^{A}_{i,\lfloor k/32 \rfloor})(B_{k,j} s^{B}_{\lfloor k/32 \rfloor,j})
+    C_{i,j} &= \Sigma_{k} (A_{i,k} s^{A}_{i,\lfloor k/32 \rfloor})(B_{k,j} s^{B}_{\lfloor k/32 \rfloor,j}) + bias_j
     \end{aligned}
   $$
 
-  where $A$ and $B$ are input matrices in the shape of `(m, k)` and `(k, n)`, respectively. $C$ is the output matrix in the shape of `(m, n)`. $s^{A}$ and $s^{B}$ are the E8M0 block scale matrices in the shape of `(m, ceil(k/32))` and `(ceil(k/32), n)`, respectively.
+  where $A$ and $B$ are input matrices in the shape of `(m, k)` and `(k, n)`, respectively. $C$ is the output matrix in the shape of `(m, n)`. $s^{A}$ and $s^{B}$ are the E8M0 block scale matrices in the shape of `(m, ceil(k/32))` and `(ceil(k/32), n)`, respectively. $bias$ is the optional bias vector in the shape of `(n,)` and is 0 when not enabled.
 - Supported products: Ascend 950PR&950DT series products
 
 ## Parameters
@@ -24,6 +24,7 @@
 | `B`       | Input     | `(k,n)`          | `f8e4m3fn/f8e5m2/f4e2m1/f4e1m2` | Right matrix. Supports `ColumnMajor`, `RowMajor`, and `nZ`. FP4 input supports `ColumnMajor` or `nZ`. |
 | `scale_B` | Input     | `(ceil(k/32),n)` | `f8e8m0`                        | Block scales of the right matrix, one per 32 elements along the k axis; shares the layout of the right matrix                                                                       |
 | `C`       | Output    | `(m,n)`          | `f32`                           | Matrix multiplication result; only the `RowMajor` layout is supported                                                                                                               |
+| `bias`    | Input(Optional) | `(n,)`     | `f32`                           | Optional bias term; layout is fixed to `VectorLayout`. When provided it travels `GM -> L1 -> biasbuf` and participates in the first `mmad_mx`; when omitted the kernel takes the plain matrix multiplication path |
 
 ## Usage Scope
 
@@ -33,6 +34,7 @@ Recommended range:
 
 - `m ≥ 256, n ≥ 256, k ≥ 256`
 - Use a multiple of 32 for `K` to avoid a partial logical scale group. FP4 packs two values per byte along `K`. An odd `K` uses a zero in the last byte's spare half and retains the original logical `K`.
+- The bias type is fixed to `f32`, matching the accumulator.
 - Keep `M`, `N`, and `K` at or below 122880 and total GM allocation at or below 10 GiB to limit accumulated error and avoid timeouts. Estimate the storage for A, B, and the FP32 output C as `M*K + K*N + 4*M*N` bytes for FP8 and `(M + N) * ceil(K / 2) + 4*M*N` bytes for FP4. Total GM allocation also includes scale buffers and any layout padding.
 
 ## Files
@@ -40,7 +42,6 @@ Recommended range:
 ```plain
 ./mx_mmad
 ├── mx_matmul.py
-├── mx_matmul_bias.py
 ├── w4a8_mx_matmul.py
 ├── gen_data.py
 ├── README.md
@@ -49,8 +50,7 @@ Recommended range:
 
 | File | Overview |
 |------|------|
-| [**`mx_matmul.py`**](mx_matmul.py) | MX matrix multiplication. |
-| [**`mx_matmul_bias.py`**](mx_matmul_bias.py) | MX matrix multiplication with bias. |
+| [**`mx_matmul.py`**](mx_matmul.py) | MX matrix multiplication with optional `f32` bias. |
 | [**`w4a8_mx_matmul.py`**](w4a8_mx_matmul.py) | MXFP8 activations with MXFP4 weights. Vector cores widen the weights to FP8 before Cube computation. |
 | [**`gen_data.py`**](gen_data.py) | Shared input and reference data generation. |
 
@@ -59,7 +59,7 @@ Recommended range:
 ### Command Line Parameters
 
 ```bash
-mx_matmul.py [--m m] [--n n] [--k k] [--layout-a layoutA] [--layout-b layoutB] [--case case] [--device deviceId] [--block-num blockNum]
+mx_matmul.py [--m m] [--n n] [--k k] [--layout-a layoutA] [--layout-b layoutB] [--bias] [--case case] [--device deviceId] [--block-num blockNum]
 ```
 
 The command line parameters are described as follows:
@@ -71,6 +71,7 @@ The command line parameters are described as follows:
 | `k`        | `1024`              | Size of the k axis of matrices A and B                                                |
 | `layoutA`  | `row`               | Layout of matrix A, `row`, `col`, or `zN`                                                    |
 | `layoutB`  | `col`               | Layout of matrix B, `row`, `col`, or `nZ`                                                    |
+| `bias`     | off                 | Whether to enable an `(n,)` `f32` bias term; when enabled a bias is generated and passed to the kernel's `gm_bias` |
 | `case`     | `f8e4m3fn,f8e4m3fn` | Data types of matrices A and B; repeat the option to run several cases in one process |
 | `deviceId` | `0`                 | ID of the device on which the program runs                                            |
 | `blockNum` | `-1`                | Number of AIC cores used; `-1` auto-detects full occupancy                            |
@@ -83,6 +84,9 @@ The command line parameters are described as follows:
 
     ```bash
     python examples/python/tla_dsl/tla/kernel/matmul/mx_mmad/mx_matmul.py --m 512 --n 512 --k 512 --device 0
+
+    # Enable the bias term
+    python examples/python/tla_dsl/tla/kernel/matmul/mx_mmad/mx_matmul.py --m 512 --n 512 --k 512 --bias --device 0
     ```
 
 3. If the following result is displayed, the sample is successfully executed and the precision verification passes:

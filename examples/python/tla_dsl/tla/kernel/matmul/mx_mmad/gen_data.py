@@ -11,7 +11,7 @@
 """Host-side MX quantization for the mx_mmad examples.
 
 Importable and torch-only: nothing here knows about TLA, so the same code can
-feed ``mx_matmul.py`` / ``mx_matmul_bias.py`` and be exercised on its own. The
+feed ``mx_matmul.py`` / ``w4a8_mx_matmul.py`` and be exercised on its own. The
 device side only ever sees the bytes this module produces -- e8m0 scale blocks
 for the MX copy routes, quantized mantissas for the operands.
 

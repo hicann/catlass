@@ -26,6 +26,11 @@ What genuinely differs is host-side: fp8 quantises with torch's float8 dtypes,
 while fp4 needs a 16-entry LUT and nibble packing. Hence two `quantize_mx_*`
 functions over one shared scale packing.
 
+``gm_bias`` is an optional 1 x N fp32 operand: when present it travels
+GM -> L1 -> biasbuf once per block and is folded into the first ``tla.mmad_mx``
+of every block through ``bias=...``. When it is None the kernel uses the plain
+MMAD path. The sample generates fp32 bias only, matching the accumulator.
+
 Scale blocks go over as the plain (M, ceil(K/32)) and (ceil(K/32), N) matrices,
 padded to an even group count. The GM->L1
 DMA does the zZMxScale / nNMxScale fractal reorder, steered by the GM-side layout tag, so the
@@ -89,10 +94,12 @@ def mx_mmad_kernel(
     gm_sa: tla.Tensor,
     gm_sb: tla.Tensor,
     gm_c: tla.Tensor,
+    gm_bias: tla.Tensor | None,
     _tiling: tla.Constexpr[MxTilingParams],
 ) -> None:
     dtype_a = gm_a.ptr.dtype
     dtype_b = gm_b.ptr.dtype
+    has_bias = tla.const_expr(gm_bias is not None)
 
     c0 = 0
     c1 = 1
@@ -127,6 +134,13 @@ def mx_mmad_kernel(
     l0a = tla.allocate(tm * tk, dtype_a, tla.AddressSpace.l0a, 1024)
     l0b = tla.allocate(tk * tn, dtype_b, tla.AddressSpace.l0b, 1024)
     l0c = tla.allocate(tm * tn, tla.Float32, tla.AddressSpace.l0c, 1024)
+    if tla.const_expr(has_bias):
+        # The bias is fixed fp32 in this sample, matching the accumulator.
+        l1_bias = tla.allocate(tn, tla.Float32, tla.AddressSpace.l1, 512)
+        l0_bias = tla.allocate(tn, tla.Float32, tla.AddressSpace.biasbuf, 512)
+    else:
+        l1_bias = None
+        l0_bias = None
 
     ab_ready = tla.flag("ab_ready", tla.pipes.MTE2, tla.pipes.MTE1)
     l0_ready = tla.flag("l0_ready", tla.pipes.MTE1, tla.pipes.CUBE)
@@ -134,8 +148,19 @@ def mx_mmad_kernel(
     # again: MTE1 releases L1 back to MTE2, and the cube releases L0 back to MTE1.
     l1_avail = tla.flag("l1_avail", tla.pipes.MTE1, tla.pipes.MTE2)
     l0_avail = tla.flag("l0_avail", tla.pipes.CUBE, tla.pipes.MTE1)
+    if tla.const_expr(has_bias):
+        l1_bias_data_ready = tla.flag("l1_bias_data_ready", tla.pipes.MTE2, tla.pipes.MTE1)
+        l1_bias_available = tla.flag("l1_bias_available", tla.pipes.MTE1, tla.pipes.MTE2)
+        l0_bias_available = tla.flag("l0_bias_available", tla.pipes.CUBE, tla.pipes.MTE1)
+    else:
+        l1_bias_data_ready = None
+        l1_bias_available = None
+        l0_bias_available = None
 
     with tla.cube():
+        if tla.const_expr(has_bias):
+            tla.set_flag(l1_bias_available)
+            tla.set_flag(l0_bias_available)
         # One linear pass over the M x N tiles, strided by the core count, so a
         # core picks up every block_num-th tile. Same distribution basic_matmul
         # uses; the MX path is indifferent to it.
@@ -146,12 +171,20 @@ def mx_mmad_kernel(
 
             gm_c_t = tla.tile_view(gm_c, tla.make_shape(tm, tn), tla.make_coord(block_row, block_col))
             t_l0c = tla.make_tensor_like(l0c, gm_c_t)
+            if tla.const_expr(has_bias):
+                gm_bias_t = tla.tile_view(gm_bias, tla.make_shape(tn), tla.make_coord(block_col))
+                t_l1_bias = tla.make_tensor_like(l1_bias, gm_bias_t, tla.arch.VectorLayout)
+                t_l0_bias = tla.make_tensor_like(l0_bias, t_l1_bias, tla.arch.VectorLayout)
 
             # Set here rather than once outside: each tile's K loop consumes both
             # flags on the way out, so the pair has to be re-armed per tile for
             # the counts to balance.
             tla.set_flag(l1_avail)
             tla.set_flag(l0_avail)
+            if tla.const_expr(has_bias):
+                tla.wait_flag(l1_bias_available)
+                tla.copy(t_l1_bias, gm_bias_t)
+                tla.set_flag(l1_bias_data_ready)
             for kk in tla.range(c0, k_tiles, c1):
                 # A walks K along its columns; B (column-major) and both scale
                 # blocks walk K along their rows. The M/N coordinate is the tile
@@ -233,6 +266,14 @@ def mx_mmad_kernel(
                 tla.copy(t_l0a, t_l1a, scale=t_l1sa)
                 tla.copy(t_l0b, t_l1b, scale=t_l1sb)
                 tla.set_flag(l1_avail)
+
+                if tla.const_expr(has_bias):
+                    if kk == c0:
+                        tla.wait_flag(l1_bias_data_ready)
+                        tla.wait_flag(l0_bias_available)
+                        tla.copy(t_l0_bias, t_l1_bias)
+                        tla.set_flag(l1_bias_available)
+
                 tla.set_flag(l0_ready)
                 tla.wait_flag(l0_ready)
 
@@ -241,12 +282,32 @@ def mx_mmad_kernel(
                 # tla.mmad_mx, not tla.mmad: both operands were loaded with a scale,
                 # and the two ops are not interchangeable -- passing scaled operands
                 # to tla.mmad is an error, and vice versa.
-                tla.mmad_mx(t_l0c, t_l0a, t_l0b, init_c=init_c, unit_flag=unit_flag)
+                if tla.const_expr(has_bias):
+                    if kk == c0:
+                        tla.mmad_mx(
+                            t_l0c,
+                            t_l0a,
+                            t_l0b,
+                            init_c=init_c,
+                            unit_flag=unit_flag,
+                            bias=t_l0_bias,
+                        )
+                        # Released by the cube once the MMAD has read it, so the
+                        # next block can reload the bias table slot.
+                        tla.set_flag(l0_bias_available)
+                    else:
+                        tla.mmad_mx(t_l0c, t_l0a, t_l0b, init_c=init_c, unit_flag=unit_flag)
+                else:
+                    tla.mmad_mx(t_l0c, t_l0a, t_l0b, init_c=init_c, unit_flag=unit_flag)
                 tla.set_flag(l0_avail)
 
             tla.wait_flag(l1_avail)
             tla.wait_flag(l0_avail)
             tla.copy(gm_c_t, t_l0c, tla.params.CopyL0C2DstParams(unit_flag=0b11))
+
+        if tla.const_expr(has_bias):
+            tla.wait_flag(l1_bias_available)
+            tla.wait_flag(l0_bias_available)
 
 
 def _canImplement(args: argparse.Namespace) -> None:
@@ -399,6 +460,17 @@ def run(args: argparse.Namespace) -> int:
         else:
             b_t = create_tla_tensor(inputs.b.npu(), layout_b, elem_b)
     c_t = create_tla_tensor(c_npu, "row")
+    if args.bias:
+        bias = torch.randn(n, dtype=torch.float32) * 2.0
+        bias_t = from_dlpack(
+            bias.npu(),
+            layout_tag=tla.arch.VectorLayout,
+            origin_shape=(n,),
+        ).mark_layout_dynamic()
+        ref = ref + bias.unsqueeze(0)
+    else:
+        bias_t = None
+
     # A scale block follows its operand's orientation: the transposing routes
     # (col A, row B) interleave their groups, the plain ones do not. zN is A's
     # plain form and nZ is B's, so both take their untransposed tag.
@@ -418,6 +490,9 @@ def run(args: argparse.Namespace) -> int:
         element_type=tla.Float8E8M0,
     ).mark_layout_dynamic()
 
+    # gm_bias is an optional ABI slot: compile and launch must make the same
+    # choice. When compile receives None, launch must pass None explicitly;
+    # omitting the argument changes the logical argument count.
     artifact = tla.compile(
         mx_mmad_kernel,
         a_t,
@@ -425,11 +500,20 @@ def run(args: argparse.Namespace) -> int:
         sa_t,
         sb_t,
         c_t,
+        bias_t,  # TlaTensor or None
         MxTilingParams(tm=tm, tn=tn, tk=tk),
         options="--npu-arch 3510",
     )
     block_num = get_block_num(args.block_num, args.device, kind="cube")
-    artifact(a_t, b_t, sa_t, sb_t, c_t, block_num=block_num)
+    artifact(
+        a_t,
+        b_t,
+        sa_t,
+        sb_t,
+        c_t,
+        bias_t,  # TlaTensor or None, must be same type as the arg in `tla.compile`
+        block_num=block_num,
+    )
     torch.npu.synchronize()
 
     result = c_npu.detach().cpu().float()
@@ -479,6 +563,7 @@ def main() -> int:
     # only non-transposing alternative to the default row / col pair.
     p.add_argument("--layout-a", choices=("row", "col", "zN"), default="row")
     p.add_argument("--layout-b", choices=("row", "col", "nZ"), default="col")
+    p.add_argument("--bias", action="store_true")
     p.add_argument(
         "--case",
         action="append",
