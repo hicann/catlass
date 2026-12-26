@@ -2006,6 +2006,30 @@ def _cases(device: int) -> Iterator[tuple[str, list[list[str]]]]:
         "img2col-dst-layout",
         [["end_to_end/img2col_dst_layout.py", *dev]],
     )
+    # --- end_to_end: loadimg2local, the AIPP image load and the convolution after it ---
+    for case in (
+        "yuv400-i8",
+        "yuv400-u8",
+        "yuv400-f16-convert",
+        "yuv400-i8-single-line",
+        "yuv400-u8-color-conversion",
+        "rgb888-i8-crop-constant-pad",
+        "rgb888-u8-swap-rb-color-conversion",
+        "rgb888-f16-swap-rb",
+        "xrgb8888-i8-swap-rb",
+        "xrgb8888-u8-swap-ax-edge-pad",
+        "xrgb8888-f16-swap-csc-mirror-pad",
+        "yuv420sp-i8-swap-uv-block-pad",
+        "yuv420sp-f16-csc",
+        "yuv420sp-u8-color-conversion",
+        "yuv420sp-u8-mirror-pad-4-channels",
+        "yuv420sp-f16-4-channels",
+        "yuv420sp-i8-planes-2d",
+        "yuv420sp-f16-y-2d-uv-flat",
+        "yuv420sp-i8-y-flat-uv-2d",
+        "multi-load",
+    ):
+        yield f"loadimg2local-{case}", [["end_to_end/loadimg2local_pipeline.py", *dev, "--case", case]]
     yield (
         "fp4-l1-l0-unscaled",
         [["end_to_end/fp4_l1_to_l0_copy.py", *dev]],

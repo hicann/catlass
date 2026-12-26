@@ -36,6 +36,7 @@ def fake_build(tmp_path: Path, monkeypatch):
         (stubs / subdir).mkdir(parents=True)
         (stubs / subdir / "dma.cpp").write_text("dma")
         (stubs / subdir / "system_counter.cpp").write_text("counter")
+    (stubs / "Cube" / "loadimg2local.cpp").write_text("loadimg2local")
     (stubs / "Cube" / "print_tensor.cpp").write_text("print_tensor")
     (stubs / "Scalar").mkdir()
     (stubs / "Scalar" / "atomic.cpp").write_text("atomic")
@@ -432,6 +433,7 @@ def test_icache_aggregate_rebuilds_preexisting_counter_cache(fake_build):
     assert ("aic", "icache_status") in compiled
     assert ("aiv", "icache") in compiled
     assert set(aic.read_text().splitlines()) == {
+        "loadimg2local",
         "dma",
         "counter",
         "icache_status",

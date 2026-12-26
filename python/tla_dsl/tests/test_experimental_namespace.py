@@ -13,12 +13,20 @@ def test_experimental_exports():
     assert "experimental" in dir(tla)
     assert set(experimental.__all__) == {
         "img2col",
+        "loadimg2local",
         "Img2colParams",
+        "LoadImageToLocalParams",
+        "AippParams",
+        "AippColorSpaceConvParams",
+        "AippInputFormat",
+        "AippPaddingMode",
+        "AippChannelPaddingMode",
         "height",
         "width",
         "mx_to",
     }
     assert callable(experimental.img2col)
+    assert callable(experimental.loadimg2local)
     assert callable(experimental.mx_to)
     params = experimental.Img2colParams((8, 8), (3, 3))
     assert params.stride_hw == (1, 1)
@@ -26,6 +34,16 @@ def test_experimental_exports():
     assert params.repeat_load_stride == 0
     assert params.repeat_load_time == 1
     assert params.repeat_load_axis is experimental.height
+    aipp = experimental.AippParams(experimental.AippInputFormat.YUV400_U8)
+    assert aipp.padding_mode == experimental.AippPaddingMode.CONSTANT
+    assert aipp.padding_value == (0, 0, 0, 0)
+    assert aipp.channel_padding_mode == experimental.AippChannelPaddingMode.BYTES_32
+    assert aipp.mean == (0, 0, 0)
+    assert aipp.min_value == (0.0, 0.0, 0.0)
+    assert aipp.var == (1.0, 1.0, 1.0)
+    assert aipp.csc is None
+    # The format values are the AscendC AippInputFormat enumerators.
+    assert [member.value for member in experimental.AippInputFormat] == [0, 1, 4, 9]
 
 
 @pytest.mark.parametrize(
@@ -37,7 +55,14 @@ def test_experimental_exports():
         "im2col",
         "Im2colParams",
         "img2col",
+        "loadimg2local",
         "Img2colParams",
+        "LoadImageToLocalParams",
+        "AippParams",
+        "AippColorSpaceConvParams",
+        "AippInputFormat",
+        "AippPaddingMode",
+        "AippChannelPaddingMode",
         "height",
         "width",
         "mx_to",

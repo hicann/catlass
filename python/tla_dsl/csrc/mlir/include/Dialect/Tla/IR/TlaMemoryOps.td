@@ -201,6 +201,93 @@ def Tla_Img2colOp : Tla_Op<"img2col", []> {
   let hasVerifier = 1;
 }
 
+def Tla_LoadImg2LocalOp : Tla_Op<"loadimg2local", []> {
+  let summary = "AIPP image load GM->L1";
+  let description = [{
+    Load a crop of a GM image into a contiguous L1 tensor, applying the
+    AIPP configuration. Must be nested inside a ``tla.cube`` region.
+
+    ``src`` is a GM ``u8`` image: the Y plane for ``YUV420SP_U8``, the packed
+    pixels for every other format. ``src_uv`` is the interleaved UV plane. It is
+    present exactly for ``YUV420SP_U8`` when the format is a constant, and
+    always with a runtime format, since the callee cannot tell whether it reads
+    the plane. Both are flat ``RowMajor`` or ``VectorLayout`` runs; the image
+    geometry comes from ``window``, not from the tensor shapes, which only
+    bound the storage.
+
+    ``window`` holds the fields of Ascend C's ``LoadImageToLocalParams`` in
+    pixels: source width, crop start x, crop start y, crop width, crop height,
+    then the top, bottom, left and right padding.
+
+    ``format`` and the configuration hold the arguments of Ascend C's
+    ``SetAippFunctions``. ``format`` is an ``AippInputFormat`` enumerator.
+    ``padding`` is the spatial padding mode followed by the constant fill value
+    of channels 0..3, as bit patterns of the destination type. ``swap`` is
+    ``[rb, uv, ax]`` as 0/1. ``channel_padding`` is the channel padding mode
+    followed by the fill value as a bit pattern of the destination type.
+    ``dtc`` is the type conversion: the ``u8`` mean of channels 0..2, then the
+    ``f16`` minimum and the ``f16`` scale of channels 0..2, the latter two as
+    ``f16`` bit patterns. ``csc`` is the color space conversion: 1 when enabled,
+    the nine ``int16`` matrix entries in row-major order, the three input biases
+    and the three output biases. ``single_line`` reads one source row for every
+    output row.
+
+    Every operand after the planes is a constant or a runtime value. A constant
+    out of range, or constants that break a rule, is rejected; a runtime value
+    must satisfy the same rules, and the crop must lie inside the source image.
+
+    The output is ``(rows, columns, channels)`` with ``rows = crop height + top
+    + bottom padding`` (1 in single-line mode, or without top/bottom padding in
+    constant padding mode) and ``columns = crop width + left + right padding``;
+    ``channels`` is 32 bytes per destination element, or 4, by the channel
+    padding mode. The scratch and the destination are checked against it where
+    the values it follows from are static. On 3510 the preprocessing runs as
+    scalar loops through a 256 KiB per-block GM scratch, so the output must fit
+    in that scratch.
+  }];
+  let arguments = (ins Tla_TensorType:$dst, Tla_TensorType:$src,
+                       Optional<Tla_TensorType>:$src_uv,
+                       Index:$src_w,
+                       Index:$crop_x, Index:$crop_y, Index:$crop_w, Index:$crop_h,
+                       Index:$pad_top, Index:$pad_bottom, Index:$pad_left, Index:$pad_right,
+                       Index:$format,
+                       Index:$padding_mode,
+                       Index:$padding_value_0, Index:$padding_value_1,
+                       Index:$padding_value_2, Index:$padding_value_3,
+                       Index:$swap_rb, Index:$swap_uv, Index:$swap_ax,
+                       Index:$channel_padding_mode, Index:$channel_padding_value,
+                       Index:$mean_0, Index:$mean_1, Index:$mean_2,
+                       Index:$min_0, Index:$min_1, Index:$min_2,
+                       Index:$var_0, Index:$var_1, Index:$var_2,
+                       Index:$csc_enable,
+                       Index:$csc_r0c0, Index:$csc_r0c1, Index:$csc_r0c2,
+                       Index:$csc_r1c0, Index:$csc_r1c1, Index:$csc_r1c2,
+                       Index:$csc_r2c0, Index:$csc_r2c1, Index:$csc_r2c2,
+                       Index:$csc_bias_in_0, Index:$csc_bias_in_1, Index:$csc_bias_in_2,
+                       Index:$csc_bias_out_0, Index:$csc_bias_out_1, Index:$csc_bias_out_2,
+                       Index:$single_line);
+  let assemblyFormat = [{
+    $dst `,` $src (`,` $src_uv^)?
+    `window` `(` $src_w `,` $crop_x `,` $crop_y `,` $crop_w `,` $crop_h `,`
+                  $pad_top `,` $pad_bottom `,` $pad_left `,` $pad_right `)`
+    `format` `(` $format `)`
+    `padding` `(` $padding_mode `,` $padding_value_0 `,` $padding_value_1 `,`
+                  $padding_value_2 `,` $padding_value_3 `)`
+    `swap` `(` $swap_rb `,` $swap_uv `,` $swap_ax `)`
+    `channel_padding` `(` $channel_padding_mode `,` $channel_padding_value `)`
+    `dtc` `(` $mean_0 `,` $mean_1 `,` $mean_2 `,` $min_0 `,` $min_1 `,` $min_2 `,`
+             $var_0 `,` $var_1 `,` $var_2 `)`
+    `csc` `(` $csc_enable `,` $csc_r0c0 `,` $csc_r0c1 `,` $csc_r0c2 `,`
+             $csc_r1c0 `,` $csc_r1c1 `,` $csc_r1c2 `,` $csc_r2c0 `,` $csc_r2c1 `,`
+             $csc_r2c2 `,` $csc_bias_in_0 `,` $csc_bias_in_1 `,` $csc_bias_in_2 `,`
+             $csc_bias_out_0 `,` $csc_bias_out_1 `,` $csc_bias_out_2 `)`
+    `single_line` `(` $single_line `)`
+    attr-dict `:`
+    qualified(type($dst)) `,` qualified(type($src)) (`,` qualified(type($src_uv))^)?
+  }];
+  let hasVerifier = 1;
+}
+
 def Tla_FillOp : Tla_Op<"fill", []> {
   let summary = "Fill a region of an L1 tile with a bit pattern";
   let description = [{

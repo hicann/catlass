@@ -1418,8 +1418,10 @@ static bool isAicTemplateRuntimeCall(StringRef name)
     // L1 -> L0 loads that also attach the e8m0 scale block.
     if (name.starts_with("copy_mx_l1_"))
         return true;
-    // The img2col L1 -> L0A load, and the NC1HWC0 feature-map copy that feeds it.
-    if (name.starts_with("img2col_l1_") || name.starts_with("copy_gm_zNUnAlign_to_l1_zNUnAlign_"))
+    // The img2col L1 -> L0A load, the GM -> L1 AIPP image load, and the
+    // NC1HWC0 feature-map copy that feeds the convolution path.
+    if (name.starts_with("img2col_l1_") || name.starts_with("loadimg2local_") ||
+        name.starts_with("copy_gm_zNUnAlign_to_l1_zNUnAlign_"))
         return true;
     // Packed FP4 uploads and L0 loads use symbols named by their encoding.
     if ((name.starts_with("copy_gm_") || name.starts_with("copy_l1_")) &&

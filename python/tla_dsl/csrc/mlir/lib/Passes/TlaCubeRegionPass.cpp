@@ -642,6 +642,106 @@ private:
     DenseMap<Value, Value>& loweredMemrefByValue;
 };
 
+// tla.loadimg2local: GM image -> L1 through the AIPP helper. No shape/stride/coord
+// descriptor is needed: the callee takes the three base memrefs and their view
+// offsets in elements, then the window and configuration operands as i32.
+struct LowerTlaLoadImg2LocalPattern : public OpRewritePattern<::tla::LoadImg2LocalOp> {
+    LowerTlaLoadImg2LocalPattern(
+        MLIRContext* ctx, DenseMap<Value, TensorDescriptor>& tensorDescriptorByValue,
+        SmallVectorImpl<Operation*>& toErase, DenseMap<Value, Value>& loweredMemrefByValue)
+        : OpRewritePattern<::tla::LoadImg2LocalOp>(ctx),
+          tensorDescriptorByValue(tensorDescriptorByValue),
+          toErase(toErase),
+          loweredMemrefByValue(loweredMemrefByValue)
+    {}
+
+    LogicalResult matchAndRewrite(::tla::LoadImg2LocalOp op, PatternRewriter& rewriter) const override
+    {
+        auto lookup = [&](Value v, StringRef what) -> const TensorDescriptor* {
+            auto it = tensorDescriptorByValue.find(v);
+            if (it == tensorDescriptorByValue.end()) {
+                op.emitError() << "missing descriptor for tla.loadimg2local " << what << " tensor";
+                return nullptr;
+            }
+            return &it->second;
+        };
+        const TensorDescriptor* dstDesc = lookup(op.getDst(), "dst");
+        const TensorDescriptor* srcDesc = lookup(op.getSrc(), "src");
+        Value srcUv = op.getSrcUv();
+        const TensorDescriptor* uvDesc = srcUv ? lookup(srcUv, "src_uv") : srcDesc;
+        if (!dstDesc || !srcDesc || !uvDesc)
+            return failure();
+
+        auto buildRuntimeMemref = [&](const TensorDescriptor& desc) -> FailureOr<Value> {
+            FailureOr<Value> base = ::tla::getOrMaterializeDescriptorBaseMemref(
+                rewriter, op.getLoc(), desc, op.getOperation(), loweredMemrefByValue);
+            if (failed(base))
+                return failure();
+            auto baseType = dyn_cast<MemRefType>((*base).getType());
+            if (!baseType)
+                return failure();
+            return ::tla::castMemrefToType(rewriter, op.getLoc(), *base, ::tla::getDynamicStridedMemrefType(baseType));
+        };
+        FailureOr<Value> srcMemref = buildRuntimeMemref(*srcDesc);
+        FailureOr<Value> uvMemref = srcUv ? buildRuntimeMemref(*uvDesc) : srcMemref;
+        FailureOr<Value> dstMemref = buildRuntimeMemref(*dstDesc);
+        if (failed(srcMemref) || failed(uvMemref) || failed(dstMemref))
+            return failure();
+
+        // The helper is instantiated per GM memref rank. An absent UV plane
+        // hands the Y plane to the callee again, which never reads it.
+        int64_t srcRank = cast<MemRefType>((*srcMemref).getType()).getRank();
+        int64_t uvRank = cast<MemRefType>((*uvMemref).getType()).getRank();
+        if ((srcRank != 1 && srcRank != 2) || (uvRank != 1 && uvRank != 2)) {
+            op.emitError("tla.loadimg2local source planes must lower to rank-1 or rank-2 memrefs");
+            return failure();
+        }
+        mlir::Type dstElem = dstDesc->elementType;
+        StringRef typeName = dstElem.isUnsignedInteger(8) ? "uint8_t" :
+                             dstElem.isSignlessInteger(8) ? "int8_t" :
+                             dstElem.isF16()              ? "half" :
+                                                            StringRef{};
+        if (typeName.empty()) {
+            op.emitError("unsupported tla.loadimg2local destination element type ") << dstElem;
+            return failure();
+        }
+        std::string calleeName =
+            (Twine("loadimg2local_gm_r") + Twine(srcRank) + "_r" + Twine(uvRank) + "_to_l1_" + typeName).str();
+
+        SmallVector<Value, 56> payload;
+        auto appendOffset = [&](const TensorDescriptor& desc) {
+            Value offset = ::tla::descriptorViewElementOffset(rewriter, op.getLoc(), desc);
+            payload.push_back(
+                offset ? ::tla::castValueToI64(rewriter, op.getLoc(), offset) :
+                         rewriter.create<arith::ConstantIntOp>(op.getLoc(), 0, 64).getResult());
+        };
+        appendOffset(*srcDesc);
+        appendOffset(*uvDesc);
+        appendOffset(*dstDesc);
+
+        // The window and the configuration follow the planes as operands; the
+        // callee takes them as i32 in that order.
+        for (Value v : op->getOperands().drop_front(srcUv ? 3 : 2))
+            payload.push_back(rewriter.create<arith::IndexCastOp>(op.getLoc(), rewriter.getI32Type(), v));
+
+        SmallVector<Type, 56> operandTypes = {(*srcMemref).getType(), (*uvMemref).getType(), (*dstMemref).getType()};
+        for (Value v : payload)
+            operandTypes.push_back(v.getType());
+        SmallVector<Value, 56> operands = {*srcMemref, *uvMemref, *dstMemref};
+        operands.append(payload.begin(), payload.end());
+
+        auto callee = ::tla::getOrCreateRuntimeCall(op->getParentOfType<ModuleOp>(), calleeName, operandTypes);
+        rewriter.create<func::CallOp>(op.getLoc(), callee, operands);
+        toErase.push_back(op.getOperation());
+        return success();
+    }
+
+private:
+    DenseMap<Value, TensorDescriptor>& tensorDescriptorByValue;
+    SmallVectorImpl<Operation*>& toErase;
+    DenseMap<Value, Value>& loweredMemrefByValue;
+};
+
 struct LowerTlaCopyPattern : public OpRewritePattern<::tla::CopyOp> {
     LowerTlaCopyPattern(
         MLIRContext* ctx, DenseMap<Value, TensorDescriptor>& tensorDescriptorByValue,
@@ -1197,6 +1297,21 @@ public:
             PatternRewriter rewriter(op.getContext());
             rewriter.setInsertionPoint(op);
             if (failed(lowerImg2col.matchAndRewrite(op, rewriter)))
+                passFailed = true;
+        }
+
+        // tla.loadimg2local shares the img2col descriptors and lowers to the
+        // GM -> L1 AIPP helper in the same window.
+        LowerTlaLoadImg2LocalPattern lowerLoadImg2Local(
+            &getContext(), tensorDescriptorByValue, toErase, lowering.loweredMemrefByValue);
+        SmallVector<::tla::LoadImg2LocalOp, 8> loadImg2LocalOps;
+        root->walk([&](::tla::LoadImg2LocalOp op) { loadImg2LocalOps.push_back(op); });
+        for (::tla::LoadImg2LocalOp op : loadImg2LocalOps) {
+            if (!op || !op->getBlock())
+                continue;
+            PatternRewriter rewriter(op.getContext());
+            rewriter.setInsertionPoint(op);
+            if (failed(lowerLoadImg2Local.matchAndRewrite(op, rewriter)))
                 passFailed = true;
         }
 

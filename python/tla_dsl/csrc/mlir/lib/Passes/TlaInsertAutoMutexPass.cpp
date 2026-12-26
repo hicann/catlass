@@ -575,6 +575,19 @@ static LogicalResult collectInstructionPlans(
             plans.push_back(std::move(plan));
             return;
         }
+        // tla.loadimg2local ends in the same GM -> L1 MTE2 copy as a Fill, with
+        // the scalar preprocessing ahead of it: lock only the L1 destination.
+        if (auto aipp = dyn_cast<::tla::LoadImg2LocalOp>(operation)) {
+            FailureOr<MutexIdSpace> idSpace = resolveMutexIdSpace(func, aipp);
+            if (failed(idSpace)) {
+                result = failure();
+                return;
+            }
+            InstructionPlan plan{aipp, Pipe::mte2, *idSpace, {}};
+            plan.resources.push_back(resolver.resolve(aipp.getDst()));
+            plans.push_back(std::move(plan));
+            return;
+        }
         // AscendC::Fill writes L1 on MTE2; lock only the destination buffer.
         if (auto fill = dyn_cast<::tla::FillOp>(operation)) {
             FailureOr<MutexIdSpace> idSpace = resolveMutexIdSpace(func, fill);

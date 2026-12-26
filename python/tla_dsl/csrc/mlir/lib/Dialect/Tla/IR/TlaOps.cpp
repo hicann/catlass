@@ -867,6 +867,273 @@ mlir::LogicalResult Img2colOp::verify()
     return mlir::success();
 }
 
+namespace {
+// The format operand of tla.loadimg2local carries an Ascend C AippInputFormat
+// enumerator; the runtime helper casts the value back into that enum.
+enum class AippInputFormat : int64_t
+{
+    YUV420SP_U8 = 0,
+    XRGB8888_U8 = 1,
+    RGB888_U8 = 4,
+    YUV400_U8 = 9,
+};
+} // namespace
+
+mlir::LogicalResult LoadImg2LocalOp::verify()
+{
+    if (!hasEnclosingRegion<CubeOp>(getOperation()))
+        return emitOpError("must be nested inside a tla.cube region");
+
+    auto srcTy = mlir::dyn_cast<TlaTensorType>(getSrc().getType());
+    auto dstTy = mlir::dyn_cast<TlaTensorType>(getDst().getType());
+    if (!srcTy || !dstTy)
+        return mlir::success(); // Operand type verifier handles malformed tensors.
+
+    // The device helper narrows every operand after the planes to the width of the
+    // field it feeds. Reject out-of-range constants here; a runtime value keeps its
+    // documented precondition. The frontend's index cast of a constant counts as that constant.
+    auto constant = [](mlir::Value value) -> std::optional<int64_t> {
+        if (auto cast = value.getDefiningOp<mlir::arith::IndexCastOp>())
+            value = cast.getIn();
+        llvm::APInt ap;
+        if (!mlir::matchPattern(value, mlir::m_ConstantInt(&ap)))
+            return std::nullopt;
+        return ap.getSExtValue();
+    };
+    auto requireRange = [&](mlir::Value value, llvm::StringRef what, int64_t low, int64_t high) -> mlir::LogicalResult {
+        if (std::optional<int64_t> integer = constant(value); integer && (*integer < low || *integer > high))
+            return emitOpError() << what << " must be in " << low << ".." << high << ", got " << *integer;
+        return mlir::success();
+    };
+    for (auto [value, what] :
+         {std::pair{getSrcW(), "window source width"}, std::pair{getCropW(), "window crop width"},
+          std::pair{getCropH(), "window crop height"}}) {
+        if (mlir::failed(requireRange(value, what, 2, 4095)))
+            return mlir::failure();
+    }
+    for (auto [value, what] : {std::pair{getCropX(), "window crop x"}, std::pair{getCropY(), "window crop y"}}) {
+        if (mlir::failed(requireRange(value, what, 0, 4095)))
+            return mlir::failure();
+    }
+    for (auto [value, what] :
+         {std::pair{getPadTop(), "window top padding"}, std::pair{getPadBottom(), "window bottom padding"},
+          std::pair{getPadLeft(), "window left padding"}, std::pair{getPadRight(), "window right padding"}}) {
+        if (mlir::failed(requireRange(value, what, 0, 32)))
+            return mlir::failure();
+    }
+    std::optional<int64_t> srcW = constant(getSrcW());
+    std::optional<int64_t> cropX = constant(getCropX()), cropY = constant(getCropY());
+    std::optional<int64_t> cropW = constant(getCropW()), cropH = constant(getCropH());
+    std::optional<int64_t> padTop = constant(getPadTop()), padBottom = constant(getPadBottom());
+    std::optional<int64_t> padLeft = constant(getPadLeft()), padRight = constant(getPadRight());
+
+    std::optional<int64_t> format = constant(getFormat());
+    auto isFormat = [&](AippInputFormat candidate) -> bool { return format == static_cast<int64_t>(candidate); };
+    if (format && !isFormat(AippInputFormat::YUV420SP_U8) && !isFormat(AippInputFormat::XRGB8888_U8) &&
+        !isFormat(AippInputFormat::RGB888_U8) && !isFormat(AippInputFormat::YUV400_U8))
+        return emitOpError() << "format must be an AippInputFormat enumerator, 0, 1, 4 or 9, got " << *format;
+    bool isYuv420sp = isFormat(AippInputFormat::YUV420SP_U8);
+    bool isXrgb = isFormat(AippInputFormat::XRGB8888_U8);
+    bool isRgb = isFormat(AippInputFormat::RGB888_U8);
+    // Chroma is subsampled 2x2 in YUV420SP, and every format steps whole pixels.
+    if ((cropX && *cropX % 2 != 0) || (isYuv420sp && ((cropY && *cropY % 2 != 0) || (srcW && *srcW % 2 != 0))))
+        return emitOpError("window crop x must be even; YUV420SP_U8 also needs an even crop y and source width");
+
+    // A plane is a flat run of bytes: the image geometry rides in ``window``,
+    // so the tensor only has to be a GM u8 run of one of the two linear tags.
+    auto verifyPlane = [&](mlir::Value plane, llvm::StringRef what) -> mlir::LogicalResult {
+        auto planeTy = mlir::dyn_cast<TlaTensorType>(plane.getType());
+        if (!planeTy)
+            return mlir::success();
+        LayoutTag tag = planeTy.getLayout().getLayoutTag();
+        if (planeTy.getPtr().getAddrspace() != AddressSpace::gm || !planeTy.getPtr().getPointee().isUnsignedInteger(8))
+            return emitOpError() << what << " must be a GM u8 image plane, got "
+                                 << stringifyAddressSpace(planeTy.getPtr().getAddrspace()) << "/"
+                                 << planeTy.getPtr().getPointee();
+        if (tag != LayoutTag::RowMajor && tag != LayoutTag::VectorLayout)
+            return emitOpError() << what << " must be a flat RowMajor or VectorLayout run, got "
+                                 << stringifyLayoutTag(tag);
+        // The callee reads one flat run from the base pointer: a static layout has to be tightly packed.
+        llvm::SmallVector<int64_t, 4> shape, stride;
+        if (failed(getIndexTreeLeavesForVerify(getOperation(), planeTy.getLayout().getShape(), shape, "shape")) ||
+            failed(getIndexTreeLeavesForVerify(getOperation(), planeTy.getLayout().getStride(), stride, "stride")))
+            return mlir::failure();
+        int64_t run = 1;
+        bool packed = shape.size() == stride.size();
+        for (auto [extent, step] : llvm::zip(llvm::reverse(shape), llvm::reverse(stride))) {
+            if (mlir::ShapedType::isDynamic(extent) || mlir::ShapedType::isDynamic(step))
+                return mlir::success(); // A dynamic extent or stride is the caller's to keep packed.
+            packed &= step == run;
+            run *= extent;
+        }
+        if (!packed)
+            return emitOpError() << what << " must be one contiguous run of bytes";
+        return mlir::success();
+    };
+    if (mlir::failed(verifyPlane(getSrc(), "src")))
+        return mlir::failure();
+    mlir::Value srcUv = getSrcUv();
+    // With a constant format the plane is present exactly when the callee reads
+    // it. With a runtime format the callee cannot tell, so it is always passed.
+    if (format ? isYuv420sp != static_cast<bool>(srcUv) : !srcUv)
+        return emitOpError(
+            format ? "src_uv must be present exactly for YUV420SP_U8" :
+                     "a runtime format needs src_uv, the Y plane for a format that does not read it");
+    if (srcUv && mlir::failed(verifyPlane(srcUv, "src_uv")))
+        return mlir::failure();
+
+    if (dstTy.getPtr().getAddrspace() != AddressSpace::l1 ||
+        dstTy.getLayout().getLayoutTag() != LayoutTag::VectorLayout)
+        return emitOpError("destination must be a contiguous L1 tensor tagged VectorLayout, got ")
+               << stringifyAddressSpace(dstTy.getPtr().getAddrspace()) << "/"
+               << stringifyLayoutTag(dstTy.getLayout().getLayoutTag());
+    ::mlir::Type dstElem = dstTy.getPtr().getPointee();
+    int64_t elementBytes = dstElem.isF16() ? 2 : (dstElem.isUnsignedInteger(8) || dstElem.isSignlessInteger(8)) ? 1 : 0;
+    if (elementBytes == 0)
+        return emitOpError("destination element type must be u8, i8, or f16, got ") << dstElem;
+
+    std::optional<int64_t> paddingMode = constant(getPaddingMode());
+    std::optional<int64_t> singleLine = constant(getSingleLine());
+    // Single-line mode reads one row, so the vertical padding has only that row to copy from.
+    std::optional<int64_t> cropRows = singleLine && *singleLine ? std::optional<int64_t>(1) : cropH;
+    if (mlir::failed(requireRange(getPaddingMode(), "padding mode", 0, 3)))
+        return mlir::failure();
+    // Constant padding only fills columns; block and mirrored-block padding copy
+    // from the crop, so they cannot reach further than the crop extends.
+    if (paddingMode && *paddingMode == 0 && ((padTop && *padTop != 0) || (padBottom && *padBottom != 0)))
+        return emitOpError("constant padding supports left and right padding only");
+    auto exceeds = [](std::optional<int64_t> size, std::optional<int64_t> crop) {
+        return size && crop && *size > *crop;
+    };
+    if (paddingMode && *paddingMode >= 2 &&
+        (exceeds(padTop, cropRows) || exceeds(padBottom, cropRows) || exceeds(padLeft, cropW) ||
+         exceeds(padRight, cropW)))
+        return emitOpError("block and mirrored-block padding cannot exceed the crop size");
+    std::optional<int64_t> channelPaddingMode = constant(getChannelPaddingMode());
+    if (channelPaddingMode && *channelPaddingMode != 0 && *channelPaddingMode != 1)
+        return emitOpError("channel_padding mode must be 0 (32 bytes) or 1 (4 channels)");
+    std::optional<int64_t> swapRb = constant(getSwapRb());
+    std::optional<int64_t> swapUv = constant(getSwapUv()), swapAx = constant(getSwapAx());
+    std::optional<int64_t> cscEnable = constant(getCscEnable());
+    for (auto [value, what] :
+         {std::pair{getSwapRb(), "swap entries"}, std::pair{getSwapUv(), "swap entries"},
+          std::pair{getSwapAx(), "swap entries"}, std::pair{getCscEnable(), "csc enable flag"},
+          std::pair{getSingleLine(), "single_line"}}) {
+        if (std::optional<int64_t> flag = constant(value); flag && *flag != 0 && *flag != 1)
+            return emitOpError() << what << " must be 0 or 1";
+    }
+    // Which swaps the load reads follows the format, where that is a constant.
+    if (format) {
+        if (swapRb && *swapRb != 0 && !isRgb && !isXrgb)
+            return emitOpError("swapping R/B needs RGB888_U8 or XRGB8888_U8");
+        if (swapUv && *swapUv != 0 && !isYuv420sp)
+            return emitOpError("swapping U/V needs YUV420SP_U8");
+        if (swapAx && *swapAx != 0 && !isXrgb)
+            return emitOpError("swapping A/X needs XRGB8888_U8");
+    }
+
+    // The helper narrows the configuration to the field widths of AippParams: u8
+    // means and biases, i16 matrix entries, u16 bit patterns. A fill value is a bit
+    // pattern of the destination type, or the value itself for u8 and i8.
+    for (auto [value, what] :
+         {std::pair{getMean_0(), "dtc mean"}, std::pair{getMean_1(), "dtc mean"}, std::pair{getMean_2(), "dtc mean"},
+          std::pair{getCscBiasIn_0(), "csc bias"}, std::pair{getCscBiasIn_1(), "csc bias"},
+          std::pair{getCscBiasIn_2(), "csc bias"}, std::pair{getCscBiasOut_0(), "csc bias"},
+          std::pair{getCscBiasOut_1(), "csc bias"}, std::pair{getCscBiasOut_2(), "csc bias"}}) {
+        if (mlir::failed(requireRange(value, what, 0, 255)))
+            return mlir::failure();
+    }
+    for (auto [value, what] :
+         {std::pair{getCscR0c0(), "csc matrix entry"}, std::pair{getCscR0c1(), "csc matrix entry"},
+          std::pair{getCscR0c2(), "csc matrix entry"}, std::pair{getCscR1c0(), "csc matrix entry"},
+          std::pair{getCscR1c1(), "csc matrix entry"}, std::pair{getCscR1c2(), "csc matrix entry"},
+          std::pair{getCscR2c0(), "csc matrix entry"}, std::pair{getCscR2c1(), "csc matrix entry"},
+          std::pair{getCscR2c2(), "csc matrix entry"}}) {
+        if (mlir::failed(requireRange(value, what, -32768, 32767)))
+            return mlir::failure();
+    }
+    for (auto [value, what] :
+         {std::pair{getMin_0(), "f16 bit pattern"}, std::pair{getMin_1(), "f16 bit pattern"},
+          std::pair{getMin_2(), "f16 bit pattern"}, std::pair{getVar_0(), "f16 bit pattern"},
+          std::pair{getVar_1(), "f16 bit pattern"}, std::pair{getVar_2(), "f16 bit pattern"}}) {
+        if (mlir::failed(requireRange(value, what, 0, 65535)))
+            return mlir::failure();
+    }
+    for (auto [value, what] :
+         {std::pair{getPaddingValue_0(), "padding value"}, std::pair{getPaddingValue_1(), "padding value"},
+          std::pair{getPaddingValue_2(), "padding value"}, std::pair{getPaddingValue_3(), "padding value"},
+          std::pair{getChannelPaddingValue(), "channel padding value"}}) {
+        if (mlir::failed(
+                elementBytes == 2 ? requireRange(value, what, 0, 65535) : requireRange(value, what, -128, 255)))
+            return mlir::failure();
+    }
+
+    auto staticElements = [](TlaTensorType type) -> int64_t {
+        llvm::SmallVector<int64_t, 4> shape;
+        if (failed(getTlaIndexTreeLeaves(type.getLayout().getShape().getTree(), shape)))
+            return -1;
+        int64_t elements = 1;
+        for (int64_t extent : shape) {
+            if (mlir::ShapedType::isDynamic(extent) || extent < 1)
+                return -1;
+            elements *= extent;
+        }
+        return elements;
+    };
+    // The output size follows from the window and the padding and channel modes:
+    // check the scratch and the destination against it where those are static.
+    bool staticPads = padTop && padBottom && padLeft && padRight;
+    std::optional<int64_t> rows;
+    if (singleLine)
+        rows = *singleLine ? 1 : cropH;
+    if (rows && staticPads && cropW && paddingMode && channelPaddingMode) {
+        int64_t verticalPadding = *paddingMode == 0 ? 0 : *padTop + *padBottom;
+        int64_t outputChannels = *channelPaddingMode == 1 ? 4 : 32 / elementBytes;
+        int64_t outputElements = (*rows + verticalPadding) * (*cropW + *padLeft + *padRight) * outputChannels;
+        // The scratch-to-L1 copy moves whole 32-byte blocks.
+        int64_t outputStorage = (outputElements + 32 / elementBytes - 1) / (32 / elementBytes) * (32 / elementBytes);
+        if (outputStorage * elementBytes > 256 * 1024)
+            return emitOpError("output exceeds the 256 KiB per-block AIPP scratch");
+        int64_t dstElements = staticElements(dstTy);
+        if (dstElements >= 0 && dstElements < outputStorage)
+            return emitOpError("dst holds fewer elements than the padded output image");
+    }
+
+    // Address alignment of the effective start addresses: only a provably misaligned
+    // coordinate is rejected, a base too weakly aligned to prove it is the caller's.
+    auto staticElementOffset = [](TlaTensorType type) -> int64_t {
+        llvm::SmallVector<int64_t, 4> stride, coord;
+        if (failed(getTlaIndexTreeLeaves(type.getLayout().getStride().getTree(), stride)) ||
+            failed(getTlaIndexTreeLeaves(type.getCoord().getTree(), coord)) || stride.size() != coord.size())
+            return -1;
+        int64_t offset = 0;
+        for (auto [step, index] : llvm::zip(stride, coord)) {
+            if (mlir::ShapedType::isDynamic(step) || mlir::ShapedType::isDynamic(index))
+                return -1;
+            offset += step * index;
+        }
+        return offset;
+    };
+    int64_t dstOffset = staticElementOffset(dstTy);
+    if (dstOffset >= 0 && (dstOffset * elementBytes) % std::gcd<int64_t>(dstTy.getPtr().getAlignment(), 32) != 0)
+        return emitOpError("effective L1 destination address must be 32-byte aligned");
+    // The alignment a format needs follows the format, where that is a constant.
+    int64_t srcAlignment = isXrgb ? 4 : isYuv420sp ? 2 : 1;
+    auto verifyPlaneAlignment = [&](mlir::Value plane, llvm::StringRef what) -> mlir::LogicalResult {
+        auto planeTy = mlir::cast<TlaTensorType>(plane.getType());
+        int64_t offset = staticElementOffset(planeTy);
+        if (offset >= 0 && offset % std::gcd<int64_t>(planeTy.getPtr().getAlignment(), srcAlignment) != 0)
+            return emitOpError() << "effective " << what << " address must be " << srcAlignment << "-byte aligned";
+        return mlir::success();
+    };
+    if (mlir::failed(verifyPlaneAlignment(getSrc(), "src")))
+        return mlir::failure();
+    if (srcUv && mlir::failed(verifyPlaneAlignment(srcUv, "src_uv")))
+        return mlir::failure();
+
+    return mlir::success();
+}
+
 mlir::LogicalResult FillOp::verify()
 {
     if (mlir::failed(requireMatrixTiles(getOperation())))

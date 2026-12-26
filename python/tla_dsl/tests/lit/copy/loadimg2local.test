@@ -1,0 +1,294 @@
+// tla.loadimg2local: the lowering to the runtime call, the runtime window and configuration,
+// and what the op verifier refuses. emit.py at the end builds one case per RUN line: the
+// lowering cases are the frontend's own output, the verifier cases a hand-built op.
+//
+// RUN: split-file %s %t
+// RUN: %python %t/emit.py lowering yuv400 | %tla_compile - -o - | %filecheck %s --check-prefixes=CALL,YUV400
+// RUN: %python %t/emit.py lowering yuv420sp | %tla_compile - -o - | %filecheck %s --check-prefixes=CALL,YUV420SP
+// RUN: %python %t/emit.py lowering runtime-window | %tla_compile - -o - | %filecheck %s --check-prefix=WINDOW
+// RUN: %python %t/emit.py lowering runtime-config | %tla_compile - -o - | %filecheck %s --check-prefix=CONFIG
+// RUN: %python %t/emit.py verifier format=5 > %t/case.mlir && not %tla_compile %t/case.mlir -o - 2>&1 | %filecheck %s --check-prefix=BAD-FORMAT
+// RUN: %python %t/emit.py verifier padding_mode=0 pad_top=1 > %t/case.mlir && not %tla_compile %t/case.mlir -o - 2>&1 | %filecheck %s --check-prefix=PAD
+// RUN: %python %t/emit.py verifier runtime_format=1 > %t/case.mlir && not %tla_compile %t/case.mlir -o - 2>&1 | %filecheck %s --check-prefix=RUNTIME-FORMAT
+// RUN: %python %t/emit.py verifier crop_w=1 > %t/case.mlir && not %tla_compile %t/case.mlir -o - 2>&1 | %filecheck %s --check-prefix=RANGE
+// RUN: %python %t/emit.py verifier padding_mode=2 pad_top=2 single_line=1 > %t/case.mlir && not %tla_compile %t/case.mlir -o - 2>&1 | %filecheck %s --check-prefix=SINGLE-LINE
+// RUN: %python %t/emit.py verifier src=8,8/16,1/8,16 > %t/case.mlir && not %tla_compile %t/case.mlir -o - 2>&1 | %filecheck %s --check-prefix=STRIDE
+// RUN: %python %t/emit.py verifier typed_format=1 uv=1 > %t/case.mlir && not %tla_compile %t/case.mlir -o - 2>&1 | %filecheck %s --check-prefix=TYPED-FORMAT
+
+// The runtime call on the cube core: the three memrefs and their view offsets, then the
+// window and the configuration as i32.
+// CALL: func.func private @loadimg2local_gm_r2_r2_to_l1_int8_t(memref<?x?xui8, strided<[?, ?], offset: ?>, #hivm.address_space<gm>>, memref<?x?xui8, strided<[?, ?], offset: ?>, #hivm.address_space<gm>>, memref<?xi8, strided<[?], offset: ?>, #hivm.address_space<cbuf>>, i64, i64, i64
+// CALL-SAME: hivm.func_core_type = #hivm.func_core_type<AIC>
+// CALL-SAME: llvm.emit_c_interface
+
+// YUV400: func.func @aipp_load(%arg0: memref<16x16xui8, #hivm.address_space<gm>>)
+
+// YUV400-DAG: %[[Sixteen:[^,]+]] = llvm.mlir.constant(16 : i32) : i32
+// YUV400-DAG: %[[Eight:[^,]+]] = llvm.mlir.constant(8 : i32) : i32
+// YUV400-DAG: %[[Four:[^,]+]] = llvm.mlir.constant(4 : i32) : i32
+// YUV400-DAG: %[[Two:[^,]+]] = llvm.mlir.constant(2 : i32) : i32
+// YUV400-DAG: %[[One:[^,]+]] = llvm.mlir.constant(1 : i32) : i32
+// YUV400-DAG: %[[Zero:[^,]+]] = llvm.mlir.constant(0 : i32) : i32
+// YUV400-DAG: %[[Identity:[^,]+]] = llvm.mlir.constant(15360 : i32) : i32
+// YUV400-DAG: %[[Format:[^,]+]] = llvm.mlir.constant(9 : i32) : i32
+// YUV400-DAG: %[[Image:[^,]+]] = memref.cast %arg0 : memref<16x16xui8, #hivm.address_space<gm>> to memref<?x?xui8, strided<[?, ?], offset: ?>, #hivm.address_space<gm>>
+// The window is source width 16, crop at (2, 0) of 8x4, 1 left and 2 right padding; the
+// format is the value of YUV400_U8. A single-plane load passes the image twice.
+// YUV400: call @loadimg2local_gm_r2_r2_to_l1_int8_t(%[[Image]], %[[Image]], %{{[^,]+}}, %{{[^,]+}}, %{{[^,]+}},
+// YUV400-SAME: %[[Sixteen]], %[[Two]], %[[Zero]], %[[Eight]], %[[Four]], %[[Zero]], %[[Zero]], %[[One]], %[[Two]], %[[Format]],
+// The configuration follows in the op's order; all but the scales are zero, and 15360
+// is the f16 bit pattern of the unit scale.
+// YUV400-SAME: %[[Zero]], %[[Zero]], %[[Zero]], %[[Zero]], %[[Zero]], %[[Zero]], %[[Zero]], %[[Zero]], %[[Zero]], %[[Zero]],
+// YUV400-SAME: %[[Zero]], %[[Zero]], %[[Zero]], %[[Zero]], %[[Zero]], %[[Zero]], %[[Identity]], %[[Identity]], %[[Identity]],
+// Color space conversion off and every source row: seventeen more zeros.
+// YUV400-SAME: %[[Zero]], %[[Zero]], %[[Zero]], %[[Zero]], %[[Zero]], %[[Zero]], %[[Zero]], %[[Zero]], %[[Zero]], %[[Zero]],
+// YUV400-SAME: %[[Zero]], %[[Zero]], %[[Zero]], %[[Zero]], %[[Zero]], %[[Zero]], %[[Zero]]
+// YUV400-NOT: tla.img2col
+
+// YUV420SP_U8 adds the interleaved UV plane as the second source operand.
+// YUV420SP: func.func @aipp_load_with_uv(
+// YUV420SP-DAG: %[[Format:[^,]+]] = llvm.mlir.constant(0 : i32) : i32
+// YUV420SP-DAG: %[[Y:[^,]+]] = memref.cast %arg0 : memref<16x16xui8, #hivm.address_space<gm>> to memref<?x?xui8, strided<[?, ?], offset: ?>, #hivm.address_space<gm>>
+// YUV420SP-DAG: %[[UV:[^,]+]] = memref.cast %arg1 : memref<8x16xui8, #hivm.address_space<gm>> to memref<?x?xui8, strided<[?, ?], offset: ?>, #hivm.address_space<gm>>
+// YUV420SP_U8 is AippInputFormat value 0, and it follows the nine window values.
+// YUV420SP: call @loadimg2local_gm_r2_r2_to_l1_int8_t(%[[Y]], %[[UV]], %{{[^,]+}}, %{{[^,]+}}, %{{[^,]+}},
+// YUV420SP-SAME: %{{[^,]+}}, %{{[^,]+}}, %{{[^,]+}}, %{{[^,]+}}, %{{[^,]+}}, %{{[^,]+}}, %{{[^,]+}}, %{{[^,]+}}, %{{[^,]+}}, %[[Format]],
+// YUV420SP-SAME: %{{[^,]+}}, %{{[^,]+}}, %{{[^,]+}}, %{{[^,]+}}, %{{[^,]+}}, %{{[^,]+}}, %{{[^,]+}}, %{{[^,]+}}, %{{[^,]+}}, %{{[^,]+}}, %{{[^,]+}}, %{{[^,]+}},
+// YUV420SP-SAME: %{{[^,]+}}, %{{[^,]+}}, %{{[^,]+}}, %{{[^,]+}}, %{{[^,]+}}, %{{[^,]+}}, %{{[^,]+}}, %{{[^,]+}}, %{{[^,]+}}, %{{[^,]+}}, %{{[^,]+}}, %{{[^,]+}},
+// YUV420SP-SAME: %{{[^,]+}}, %{{[^,]+}}, %{{[^,]+}}, %{{[^,]+}}, %{{[^,]+}}, %{{[^,]+}}, %{{[^,]+}}, %{{[^,]+}}, %{{[^,]+}}, %{{[^,]+}}, %{{[^,]+}}, %{{[^,]+}}
+// YUV420SP-NOT: tla.img2col
+
+// A runtime window entry: the crop start y is a kernel argument.
+// WINDOW: func.func @aipp_load_runtime(
+// WINDOW-DAG: %[[Sixteen:[^,]+]] = llvm.mlir.constant(16 : i32) : i32
+// WINDOW-DAG: %[[Eight:[^,]+]] = llvm.mlir.constant(8 : i32) : i32
+// The kernel argument travels through index, an i64 here, and comes back as
+// the i32 crop start y: third of the nine window values.
+// WINDOW: %[[Wide:[^,]+]] = llvm.sext %arg1 : i32 to i64
+// WINDOW: %[[Y:[^,]+]] = llvm.trunc %[[Wide]] : i64 to i32
+// WINDOW: call @loadimg2local_gm_r2_r2_to_l1_int8_t(%{{[^,]+}}, %{{[^,]+}}, %{{[^,]+}}, %{{[^,]+}}, %{{[^,]+}},
+// WINDOW-SAME: %[[Sixteen]], %{{[^,]+}}, %[[Y]], %[[Eight]], %{{[^,]+}}, %{{[^,]+}}, %{{[^,]+}}, %{{[^,]+}}, %{{[^,]+}},
+// WINDOW-NOT: tla.img2col
+
+// A runtime configuration: kernel arguments, in the op's order after the window. A runtime
+// format needs the UV operand, so the image doubles as it.
+// CONFIG: func.func @aipp_load_config(
+// CONFIG-DAG: %arg4: f16
+// CONFIG-DAG: %[[Sixteen:[^,]+]] = llvm.mlir.constant(16 : i32) : i32
+// CONFIG-DAG: %[[Identity:[^,]+]] = llvm.mlir.constant(15360 : i32) : i32
+// CONFIG-DAG: %[[Matrix00:[^,]+]] = llvm.mlir.constant(66 : i32) : i32
+// Every integer argument travels through index, an i64 here; the f16 scale is reinterpreted first.
+// CONFIG-DAG: %[[ScaleBits:[^,]+]] = llvm.bitcast %arg4 : f16 to i16
+// CONFIG-DAG: %[[ScaleWide:[^,]+]] = llvm.sext %[[ScaleBits]] : i16 to i64
+// CONFIG-DAG: %[[FormatWide:[^,]+]] = llvm.sext %arg1 : i32 to i64
+// CONFIG-DAG: %[[ModeWide:[^,]+]] = llvm.sext %arg2 : i32 to i64
+// CONFIG-DAG: %[[MeanWide:[^,]+]] = llvm.sext %arg3 : i32 to i64
+// CONFIG-DAG: %[[EnableWide:[^,]+]] = llvm.sext %arg5 : i32 to i64
+// CONFIG-DAG: %[[Format:[^,]+]] = llvm.trunc %[[FormatWide]] : i64 to i32
+// CONFIG-DAG: %[[Mode:[^,]+]] = llvm.trunc %[[ModeWide]] : i64 to i32
+// CONFIG-DAG: %[[Mean:[^,]+]] = llvm.trunc %[[MeanWide]] : i64 to i32
+// CONFIG-DAG: %[[Scale:[^,]+]] = llvm.trunc %[[ScaleWide]] : i64 to i32
+// CONFIG-DAG: %[[Enable:[^,]+]] = llvm.trunc %[[EnableWide]] : i64 to i32
+// CONFIG: call @loadimg2local_gm_r2_r2_to_l1_int8_t(%{{[^,]+}}, %{{[^,]+}}, %{{[^,]+}}, %{{[^,]+}}, %{{[^,]+}}, %{{[^,]+}},
+// CONFIG-SAME: %[[Sixteen]], %{{[^,]+}}, %{{[^,]+}}, %{{[^,]+}}, %{{[^,]+}}, %{{[^,]+}}, %{{[^,]+}}, %{{[^,]+}}, %{{[^,]+}}, %[[Format]],
+// The padding mode, then the static fill values, swaps and channel padding.
+// CONFIG-SAME: %[[Mode]], %{{[^,]+}}, %{{[^,]+}}, %{{[^,]+}}, %{{[^,]+}}, %{{[^,]+}}, %{{[^,]+}}, %{{[^,]+}}, %{{[^,]+}},
+// The mean of channel 0, then the minimums and the scales.
+// CONFIG-SAME: %[[Mean]], %{{[^,]+}}, %{{[^,]+}}, %{{[^,]+}}, %{{[^,]+}}, %{{[^,]+}}, %[[Scale]], %[[Identity]], %[[Identity]],
+// The conversion switch, the matrix with its first entry, the biases, then every source row.
+// CONFIG-SAME: %[[Enable]], %[[Matrix00]], %{{[^,]+}}, %{{[^,]+}}, %{{[^,]+}}, %{{[^,]+}}, %{{[^,]+}}, %{{[^,]+}}, %{{[^,]+}}, %{{[^,]+}}, %{{[^,]+}}, %{{[^,]+}}, %{{[^,]+}}, %{{[^,]+}}, %{{[^,]+}}, %{{[^,]+}}, %{{[^,]+}}
+// CONFIG-NOT: tla.img2col
+
+// The op verifier, one diagnostic per rejected case.
+// BAD-FORMAT: 'tla.loadimg2local' op format must be an AippInputFormat enumerator, 0, 1, 4 or 9, got 5
+// PAD: 'tla.loadimg2local' op constant padding supports left and right padding only
+// RUNTIME-FORMAT: 'tla.loadimg2local' op a runtime format needs src_uv, the Y plane for a format that does not read it
+// RANGE: window crop width must be in 2..4095, got 1
+// SINGLE-LINE: 'tla.loadimg2local' op block and mirrored-block padding cannot exceed the crop size
+// STRIDE: 'tla.loadimg2local' op src must be one contiguous run of bytes
+// TYPED-FORMAT: 'tla.loadimg2local' op src_uv must be present exactly for YUV420SP_U8
+
+//--- emit.py
+"""The cases of loadimg2local.test as TLA IR.
+
+    emit.py lowering <case>              the frontend's own output for a lowering case
+    emit.py verifier <parameter=value>   a hand-built op for the op verifier
+
+The verifier cases build the op by hand, so values the frontend refuses still reach it.
+"""
+
+import sys
+
+import catlass.tla as tla
+from catlass.tla.experimental import (
+    AippColorSpaceConvParams,
+    AippInputFormat,
+    AippParams,
+    LoadImageToLocalParams,
+    loadimg2local,
+)
+from catlass.tla.runtime import make_fake_tensor
+
+# Every case loads an 8x4 crop at (2, 0) of a 16x16 image, 1 left and 2 right padding.
+WINDOW = dict(
+    horiz_size=8,
+    vert_size=4,
+    horiz_start_pos=2,
+    vert_start_pos=0,
+    src_horiz_size=16,
+    src_vert_size=16,
+    left_pad_size=1,
+    right_pad_size=2,
+)
+MATRIX = (66, 129, 25, -38, -75, 112, 112, -94, -18)
+OUTPUT = 1408  # i8 elements: 4 rows of 11 pixels, 32 bytes each
+
+
+def l1():
+    layout = tla.make_layout(tla.make_shape(OUTPUT), tla.make_stride(1), layoutTag=tla.arch.VectorLayout)
+    return tla.make_tensor(tla.allocate(OUTPUT, tla.Int8, tla.AddressSpace.l1, 32), layout)
+
+
+@tla.kernel
+def aipp_load(image: tla.Tensor, config: tla.Constexpr) -> None:
+    with tla.cube():
+        loadimg2local(l1(), image, LoadImageToLocalParams(config=config, **WINDOW))
+
+
+@tla.kernel
+def aipp_load_with_uv(image: tla.Tensor, uv: tla.Tensor, config: tla.Constexpr) -> None:
+    with tla.cube():
+        loadimg2local(l1(), image, LoadImageToLocalParams(config=config, **WINDOW), src1=uv)
+
+
+@tla.kernel
+def aipp_load_runtime(image: tla.Tensor, y: int, config: tla.Constexpr) -> None:
+    with tla.cube():
+        loadimg2local(l1(), image, LoadImageToLocalParams(config=config, **dict(WINDOW, vert_start_pos=y)))
+
+
+@tla.kernel
+def aipp_load_config(image: tla.Tensor, fmt: int, mode: int, mean: int, var: tla.Float16, enable: int) -> None:
+    config = AippParams(
+        format=fmt,
+        padding_mode=mode,
+        mean=(mean, 0, 0),
+        var=(var, 1.0, 1.0),
+        csc=AippColorSpaceConvParams(matrix=MATRIX, enable=enable),
+    )
+    with tla.cube():
+        # A runtime format needs the UV operand: the image stands in for the plane.
+        loadimg2local(l1(), image, LoadImageToLocalParams(config=config, **WINDOW), src1=image)
+
+
+def lowering(case: str) -> str:
+    def plane(shape):
+        return make_fake_tensor(
+            tla.UInt8, shape, (16, 1), layout_tag=tla.arch.RowMajor, origin_shape=shape
+        )
+
+    image, uv = plane((16, 16)), plane((8, 16))
+    yuv400 = AippParams(AippInputFormat.YUV400_U8)
+    cases = {
+        "yuv400": (aipp_load, (image, yuv400)),
+        "yuv420sp": (aipp_load_with_uv, (image, uv, AippParams(AippInputFormat.YUV420SP_U8))),
+        "runtime-window": (aipp_load_runtime, (image, 0, yuv400)),
+        "runtime-config": (aipp_load_config, (image, 0, 0, 0, tla.Float16(1.0), 1)),
+    }
+    kernel, args = cases[case]
+    return kernel.dump_mlir(type_args=args)
+
+
+DEFAULTS = dict(
+    format=9,
+    padding_mode=0,
+    pad_top=0,
+    pad_bottom=0,
+    pad_left=1,
+    pad_right=2,
+    crop_x=2,
+    crop_y=0,
+    crop_w=8,
+    crop_h=4,
+    src_w=16,
+    single_line=0,
+    uv=0,
+    runtime_format=0,
+    typed_format=0,
+    src="16,16/16,1/16,16",
+)
+
+
+def verifier(overrides: dict) -> str:
+    p = {**DEFAULTS, **overrides}
+    layout = "!tla.layout<!tla.shape<1408>, !tla.stride<1>, !tla.shape<1408>, VectorLayout>"
+    dst = f"!tla.tensor<{layout}, !tla.coord<0>, !tla.ptr<i8, l1, 32>>"
+
+    def plane(triple: str) -> str:
+        shape, stride, origin = triple.split("/")
+        return (
+            f"!tla.tensor<!tla.layout<!tla.shape<{shape}>, !tla.stride<{stride}>, "
+            f"!tla.shape<{origin}>, RowMajor>, !tla.coord<0,0>, !tla.ptr<ui8, gm, 1>>"
+        )
+
+    src, uv = plane(p["src"]), plane("8,16/16,1/8,16")
+    args = f"%arg0: {src}"
+    if p["uv"] or p["runtime_format"]:
+        args += f", %arg1: {uv if p['uv'] else 'i32'}"
+
+    constants = {}
+
+    def const(value: int) -> str:
+        return constants.setdefault(value, f"%c{value}")
+
+    def group(name: str, values: list) -> str:
+        return f"{name}({', '.join(const(value) for value in values)})"
+
+    if p["runtime_format"]:
+        fmt, ahead = "%format", ["%format = arith.index_cast %arg1 : i32 to index"]
+    elif p["typed_format"]:
+        # A typed constant reaches the op as an index cast of an integer constant.
+        fmt = "%format"
+        ahead = [
+            f"%format_i32 = arith.constant {p['format']} : i32",
+            "%format = arith.index_cast %format_i32 : i32 to index",
+        ]
+    else:
+        fmt, ahead = const(p["format"]), []
+    window = [p[key] for key in ("src_w", "crop_x", "crop_y", "crop_w", "crop_h")]
+    window += [p[key] for key in ("pad_top", "pad_bottom", "pad_left", "pad_right")]
+    op = (
+        f"      tla.loadimg2local %5, %arg0{', %arg1' if p['uv'] else ''} {group('window', window)} "
+        f"format({fmt}) {group('padding', [p['padding_mode']] + [0] * 4)} {group('swap', [0] * 3)} "
+        f"{group('channel_padding', [0] * 2)} {group('dtc', [0] * 6 + [15360] * 3)} "
+        f"{group('csc', [0] * 16)} {group('single_line', [p['single_line']])} : {dst}, {src}"
+        f"{', ' + uv if p['uv'] else ''}"
+    )
+    definitions = [f"      {name} = arith.constant {value} : index" for value, name in sorted(constants.items())]
+    return "\n".join(
+        [
+            "module {",
+            f"  tla.func @aipp_load({args}) {{",
+            "    %0 = tla.alloc_ptr{size_bytes = 1408} -> !tla.ptr<i8, l1, 32>",
+            "    %1 = tla.make_shape -> !tla.shape<1408>",
+            "    %2 = tla.make_stride -> !tla.stride<1>",
+            f"    %3 = tla.make_layout %1, %2 {{layoutTag = #tla.layout_tag<VectorLayout>}} : "
+            f"!tla.shape<1408>, !tla.stride<1> -> {layout}",
+            "    %4 = tla.make_coord -> !tla.coord<0>",
+            f"    %5 = tla.make_tensor %0, %3, %4 : !tla.ptr<i8, l1, 32>, {layout}, "
+            f"!tla.coord<0> -> {dst}",
+            "    tla.cube {",
+        ]
+        + definitions
+        + [f"      {line}" for line in ahead]
+        + [op, "    }", "    tla.return", "  }", "}"]
+    )
+
+
+if __name__ == "__main__":
+    mode, *rest = sys.argv[1:]
+    if mode == "lowering":
+        print(lowering(rest[0]))
+    else:
+        parameters = {key: value if key == "src" else int(value) for key, value in (item.split("=") for item in rest)}
+        print(verifier(parameters))

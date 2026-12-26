@@ -19,6 +19,7 @@ def helper_sources():
             "debug_tunnel",
             "dma",
             "print_tensor",
+            "loadimg2local",
             "system_counter",
         ),
         "Vector": (
@@ -107,12 +108,12 @@ def test_build_variants_preserves_print_order_and_compiles_components_once(
     shared = "atomic\ndata_sync_barrier\nnop\nprogram_counter\nscalar_bit_op\nstore_bypass_dcache\n"
     vector = sorted(helper_sources["Vector"])
     print_only = {"print_tensor", "printf", "vf_print"}
-    assert (cache / "meta_op.aic.c310.bc").read_text() == ("dma\nmmad\nsystem_counter\n" + shared)
+    assert (cache / "meta_op.aic.c310.bc").read_text() == ("dma\nloadimg2local\nmmad\nsystem_counter\n" + shared)
     assert (cache / "meta_op.aiv.c310.bc").read_text() == (
         shared + "".join(f"{name}\n" for name in vector if name not in print_only)
     )
     assert (cache / "meta_op.aic.print.c310.bc").read_text() == (
-        "debug_tunnel\ndma\nmmad\nprint_tensor\nprintf\nsystem_counter\n" + shared
+        "debug_tunnel\ndma\nloadimg2local\nmmad\nprint_tensor\nprintf\nsystem_counter\n" + shared
     )
     assert (cache / "meta_op.aiv.print.c310.bc").read_text() == (shared + "".join(f"{name}\n" for name in vector))
     compiled_once = len(set(compiled))
@@ -139,6 +140,7 @@ def test_build_variants_preserves_print_order_and_compiles_components_once(
     "relative_path",
     [
         "Cube/dma.cpp",
+        "Cube/loadimg2local.cpp",
         "Cube/print_tensor.cpp",
         "Scalar/atomic.cpp",
         "Scalar/nop.cpp",
@@ -279,9 +281,9 @@ def test_force_rebuild_replaces_legacy_aggregate_without_removing_kernel_cache(h
 
     assert (
         legacy_aggregate.read_text()
-        == "dma\nmmad\nsystem_counter\natomic\ndata_sync_barrier\nnop\nprogram_counter\nscalar_bit_op\nstore_bypass_dcache\n"
+        == "dma\nloadimg2local\nmmad\nsystem_counter\natomic\ndata_sync_barrier\nnop\nprogram_counter\nscalar_bit_op\nstore_bypass_dcache\n"
     )
-    assert (cache / "meta_op.aic.print.c310.bc").read_text().startswith("debug_tunnel\n")
+    assert (cache / "meta_op.aic.print.c310.bc").read_text().startswith("debug_tunnel\ndma\nloadimg2local\n")
     assert not (cache / "stale_component.aic.c310.bc").exists()
     assert kernel_binary.read_bytes() == b"existing compiled kernel"
     assert set(compiled) == compiled_once
