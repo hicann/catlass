@@ -1302,6 +1302,30 @@ def test_78_x_attention(build_env):
     run_case(build_env, "78_x_attention", case_cpp)
 
 
+@only_on_2201
+def test_78_x_attention_repeated_small_launch(build_env):
+    # batch * beamSize * numHeads = 16 is below the cube core count, so some AIV sub-blocks get no
+    # combine rows. Launched back to back, those cores used to hang the third launch (#1382).
+    case_base = [str(i) for i in [2, 2, 129, 4, 2, 128, 8, 8, 0]]
+    dtype = "half"
+    _ = _run(
+        [sys.executable, os.path.join(CMAKE_EXAMPLES_PATH, "78_x_attention", "gen_data.py")]
+        + case_base
+        + [dtype],
+        check=True,
+    )
+    case_cpp = case_base + [
+        "--dtype",
+        dtype,
+        "--datapath",
+        os.path.join(CMAKE_EXAMPLES_PATH, "78_x_attention", "data"),
+        "--device",
+        DEVICE_ID,
+    ]
+    for _ in range(3):
+        run_case(build_env, "78_x_attention", case_cpp)
+
+
 @only_on_3510
 def test_80_ascned950_grouped_matmul_slice_m_gelu(build_env):
     case_py = [
