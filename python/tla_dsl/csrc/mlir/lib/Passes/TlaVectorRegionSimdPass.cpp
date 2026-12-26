@@ -987,7 +987,7 @@ static bool isVectorComputeOp(Operation* op)
            isa_and_nonnull<::tla::PairWiseOp>(op) || isa_and_nonnull<::tla::GatherOp>(op) ||
            isa_and_nonnull<::tla::CastOp>(op) || isa_and_nonnull<::tla::BitCastOp>(op) ||
            isa_and_nonnull<::tla::ExpSubOp, ::tla::InplaceMulAddOp>(op) ||
-           isa_and_nonnull<::tla::AxpyOp, ::tla::SubAbsOp, ::tla::MulsCastOp>(op) ||
+           isa_and_nonnull<::tla::AxpyOp, ::tla::SubAbsOp, ::tla::MulsCastOp, ::tla::ComplexMulsOp>(op) ||
            isa_and_nonnull<::tla::PackOp>(op) || isa_and_nonnull<::tla::UnpackOp>(op) ||
            isa_and_nonnull<::tla::InterleaveOp, ::tla::DeInterleaveOp, ::tla::MullOp, ::tla::AddCOp, ::tla::SubCOp>(
                op) ||
@@ -3072,8 +3072,10 @@ static LogicalResult lowerVectorX2NextPtr(
     Value step = lookupOrCloneScalarValue(b, stride, valueMap);
     if (failed(base) || !step)
         return op->emitOpError("could not materialize the next double-VL UPDATE address");
+    auto element = cast<::tla::PtrType>(nextPtr.getType()).getPointee();
+    auto storageType = b.getIntegerType(elementStorageBits(element));
     Value offset = castValueToI64(b, loc, step);
-    Value next = b.create<LLVM::GEPOp>(loc, base->getType(), b.getI64Type(), *base, ValueRange{offset});
+    Value next = b.create<LLVM::GEPOp>(loc, base->getType(), storageType, *base, ValueRange{offset});
     mapUpdateNextPtrI64(nextPtr, b.create<LLVM::PtrToIntOp>(loc, b.getI64Type(), next), valueMap);
     return success();
 }
@@ -3103,6 +3105,39 @@ static LogicalResult lowerLoadUnalignNormalX2(
     b.create<func::CallOp>(loc, callee, arguments);
     valueMap[op.getResult()] =
         b.create<UnrealizedConversionCastOp>(loc, vectorX2AveType(b.getContext()), result).getResult(0);
+    return success();
+}
+
+static LogicalResult lowerComplexLoadX2Unaligned(
+    Operation* op, OpBuilder& b, ModuleOp module, Value source, Value result, Value stride,
+    DenseMap<Value, Value>& valueMap)
+{
+    Location loc = op->getLoc();
+    auto address = memrefUbPtr(b, loc, valueMap.lookup(source));
+    if (failed(address))
+        return op->emitOpError("requires a live UB address");
+    auto element = cast<::tla::VectorSSAx2Type>(result.getType()).getElementType();
+    auto ctx = deriveVecCtxForElement(getComplexComponentType(element));
+    if (failed(ctx))
+        return op->emitOpError("cannot derive the complex component register type");
+    Value count;
+    if (stride) {
+        count = lookupOrCloneScalarValue(b, stride, valueMap);
+        if (!count)
+            return op->emitOpError("could not materialize the complex stride");
+        count = ::tla::castToI32(b, loc, count);
+    } else {
+        count = b.create<arith::ConstantIntOp>(loc, 512 / elementStorageBytes(element), 32);
+    }
+    auto ptrType = LLVM::LLVMPointerType::get(b.getContext());
+    auto pairType = LLVM::LLVMStructType::getLiteral(b.getContext(), {ctx->vecType, ctx->vecType});
+    Value one = b.create<LLVM::ConstantOp>(loc, b.getI64Type(), b.getI64IntegerAttr(1));
+    Value slot = b.create<LLVM::AllocaOp>(loc, ptrType, pairType, one, /*alignment=*/256);
+    StringRef symbol =
+        ctx->elementType.isF16() ? "tla_load_complex_x2_unaligned_f16" : "tla_load_complex_x2_unaligned_f32";
+    auto callee = getOrCreateMaskTransferCall(module, loc, symbol, {ptrType, address->getType(), count.getType()}, {});
+    b.create<func::CallOp>(loc, callee, ValueRange{slot, *address, count});
+    valueMap[result] = b.create<LLVM::LoadOp>(loc, pairType, slot);
     return success();
 }
 
@@ -3175,6 +3210,22 @@ static LogicalResult emitAlignedStoreX2(Operation* op, OpBuilder& b, Value tile,
     return success();
 }
 
+static void emitComplexStoreX2Transfer(
+    OpBuilder& b, Location loc, ModuleOp module, Type component, Value address, Value source, Value mask, Value count,
+    bool unaligned)
+{
+    Value real = b.create<LLVM::ExtractValueOp>(loc, source, 0);
+    Value imag = b.create<LLVM::ExtractValueOp>(loc, source, 1);
+    Value preg = castMaskToPregType(b, loc, mask, fullPregVecType(b.getContext()));
+    auto symbol = (llvm::Twine("tla_store_complex_x2_") + (unaligned ? "unaligned_" : "update_") +
+                   (component.isF16() ? "f16" : "f32"))
+                      .str();
+    SmallVector<Value> arguments{address, real, imag, castToI32(b, loc, count), preg};
+    SmallVector<Type> types(ValueRange(arguments).getTypes());
+    auto callee = getOrCreateMaskTransferCall(module, loc, symbol, types, {});
+    b.create<func::CallOp>(loc, callee, arguments);
+}
+
 static LogicalResult lowerStoreX2(::tla::StoreX2Op op, OpBuilder& b, ModuleOp module, DenseMap<Value, Value>& valueMap)
 {
     Value tile = valueMap.lookup(op.getDest());
@@ -3184,6 +3235,14 @@ static LogicalResult lowerStoreX2(::tla::StoreX2Op op, OpBuilder& b, ModuleOp mo
         return op.emitOpError("could not map destination, source, or mask into the SIMD helper");
     Location loc = op.getLoc();
     if (auto component = getComplexComponentType(op.getSource().getType().getElementType())) {
+        if (op.getUnaligned()) {
+            auto address = memrefUbPtr(b, loc, tile);
+            if (failed(address))
+                return op.emitOpError("could not materialize the complex destination UB address");
+            Value count = b.create<arith::ConstantIntOp>(loc, 256 / elementStorageBytes(component), 32);
+            emitComplexStoreX2Transfer(b, loc, module, component, *address, source, mask, count, /*unaligned=*/true);
+            return success();
+        }
         auto dest = materializeDataMemref(b, loc, tile, component, 512);
         if (failed(dest))
             return op.emitOpError("could not materialize the complex destination UB address");
@@ -3494,7 +3553,12 @@ static LogicalResult lowerLoadUpdate(
     if (!source)
         return loadOp.emitError("load_update source is not mapped in vector helper"), failure();
     if (isa<::tla::VectorSSAx2Type>(loadOp.getResult().getType())) {
-        if (failed(lowerLoadX2(loadOp, b, loadOp.getSource(), loadOp.getResult(), valueMap)))
+        LogicalResult loaded =
+            loadOp.getUnaligned() ?
+                lowerComplexLoadX2Unaligned(
+                    loadOp, b, module, loadOp.getSource(), loadOp.getResult(), loadOp.getPostUpdateStride(), valueMap) :
+                lowerLoadX2(loadOp, b, loadOp.getSource(), loadOp.getResult(), valueMap);
+        if (failed(loaded))
             return failure();
         return lowerVectorX2NextPtr(loadOp, b, source, loadOp.getPostUpdateStride(), loadOp.getNextPtr(), valueMap);
     }
@@ -3699,12 +3763,8 @@ static LogicalResult lowerBitCast(::tla::BitCastOp bitCastOp, OpBuilder& b, Dens
     auto srcVecType = dyn_cast<VectorType>(src.getType());
     if (!srcVecType)
         return bitCastOp.emitError("tla.bitcast source is not a vector value"), failure();
-    // Complex values and their component views share one physical register type.
-    if (getComplexComponentType(tlaSrcElem) || getComplexComponentType(tlaDstElem)) {
-        valueMap[bitCastOp.getResult()] = src;
-        return success();
-    }
-    Type dstElementType = aveVectorElementType(tlaDstElem);
+    Type component = getComplexComponentType(tlaDstElem);
+    Type dstElementType = component ? component : aveVectorElementType(tlaDstElem);
     // Values stay signless; signedness lives in the !tla.vector type only.
     if (auto intType = dyn_cast<IntegerType>(dstElementType))
         if (!intType.isSignless())
@@ -3713,7 +3773,9 @@ static LogicalResult lowerBitCast(::tla::BitCastOp bitCastOp, OpBuilder& b, Dens
     if (failed(dstLanes))
         return bitCastOp.emitError("unsupported register element width"), failure();
     auto dstVecType = VectorType::get({*dstLanes}, dstElementType);
-    valueMap[bitCastOp.getResult()] = b.create<mlir::vector::BitCastOp>(loc, dstVecType, src).getResult();
+    bool complex = component || getComplexComponentType(tlaSrcElem);
+    valueMap[bitCastOp.getResult()] =
+        complex && srcVecType == dstVecType ? src : b.create<mlir::vector::BitCastOp>(loc, dstVecType, src).getResult();
     return success();
 }
 
@@ -3898,13 +3960,13 @@ static LogicalResult lowerFull(
 {
     Operation& op = *fullOp.getOperation();
     Location loc = op.getLoc();
-    bool doubleVl = isa<::tla::VectorSSAx2Type>(fullOp.getResult().getType());
-    if (Value imagInput = fullOp.getImag()) {
-        Value real = lookupOrCloneScalarValue(b, fullOp.getValue(), valueMap);
-        Value imag = lookupOrCloneScalarValue(b, imagInput, valueMap);
-        auto ctx = deriveVecCtxForElement(imagInput.getType());
-        if (!real || !imag || failed(ctx))
-            return fullOp.emitOpError("could not map the scalar components into the SIMD region");
+    Type result = fullOp.getResult().getType();
+    bool doubleVl = isa<::tla::VectorSSAx2Type>(result);
+    if (Type component = getComplexComponentType(tlaElementOr(result, result))) {
+        auto ctx = deriveVecCtxForElement(component);
+        if (failed(ctx))
+            return fullOp.emitOpError("unsupported complex component type");
+        Type reg = ctx->vecType;
         Value mask;
         if (fullOp.getMask()) {
             mask = valueMap.lookup(fullOp.getMask());
@@ -3918,14 +3980,36 @@ static LogicalResult lowerFull(
                     loc, pregType, castMaskToPregType(b, loc, mask, pregType), lower);
             }
         }
-        Type reg = ctx->vecType;
-        auto broadcast = [&](Value scalar) -> Value {
-            if (mask)
-                return b.create<hivmave::VFBroadcastScalarMaskOp>(loc, reg, scalar, mask).getRes();
-            return b.create<hivmave::VFBroadcastScalarOp>(loc, reg, scalar).getRes();
-        };
-        real = broadcast(real);
-        imag = broadcast(imag);
+        Value real, imag;
+        if (Value imagInput = fullOp.getImag()) {
+            real = lookupOrCloneScalarValue(b, fullOp.getValue(), valueMap);
+            imag = lookupOrCloneScalarValue(b, imagInput, valueMap);
+            if (!real || !imag)
+                return fullOp.emitOpError("could not map the scalar components into the SIMD region");
+            auto broadcast = [&](Value scalar) -> Value {
+                if (mask)
+                    return b.create<hivmave::VFBroadcastScalarMaskOp>(loc, reg, scalar, mask).getRes();
+                return b.create<hivmave::VFBroadcastScalarOp>(loc, reg, scalar).getRes();
+            };
+            real = broadcast(real);
+            imag = broadcast(imag);
+        } else {
+            Value source = valueMap.lookup(fullOp.getValue());
+            if (!source)
+                return fullOp.emitOpError("could not map the complex source register into the SIMD region");
+            if (doubleVl) {
+                real = b.create<LLVM::ExtractValueOp>(loc, source, 0);
+                imag = b.create<LLVM::ExtractValueOp>(loc, source, 1);
+            } else {
+                auto parts = b.create<hivmave::VFDeInterleaveOp>(loc, TypeRange{reg, reg}, ValueRange{source, source});
+                real = parts.getResult(0);
+                imag = parts.getResult(1);
+            }
+            if (!mask)
+                mask = fullMasks.get(loc, ctx->vecType.getNumElements());
+            real = b.create<hivmave::VFBroadcastVectorOp>(loc, reg, real, mask, true).getRes();
+            imag = b.create<hivmave::VFBroadcastVectorOp>(loc, reg, imag, mask, true).getRes();
+        }
         if (doubleVl) {
             auto pairType = LLVM::LLVMStructType::getLiteral(b.getContext(), {reg, reg});
             Value pair = b.create<LLVM::UndefOp>(loc, pairType);
@@ -5822,12 +5906,18 @@ static LogicalResult lowerStoreUpdate(
     Value source = valueMap.lookup(storeOp.getSource());
     if (!dest || !source)
         return failure();
-    if (isa<::tla::VectorSSAx2Type>(storeOp.getSource().getType())) {
+    if (auto pairType = dyn_cast<::tla::VectorSSAx2Type>(storeOp.getSource().getType())) {
         auto address = memrefUbPtr(b, loc, dest);
         Value stride = lookupOrCloneScalarValue(b, storeOp.getPostUpdateStride(), valueMap);
         Value mask = valueMap.lookup(storeOp.getMask());
         if (failed(address) || !stride || !mask)
             return storeOp.emitOpError("could not materialize double-VL UPDATE store operands");
+        if (auto component = getComplexComponentType(pairType.getElementType())) {
+            emitComplexStoreX2Transfer(
+                b, loc, module, component, *address, source, mask, stride, storeOp.getUnaligned());
+            return lowerVectorX2NextPtr(
+                storeOp, b, dest, storeOp.getPostUpdateStride(), storeOp.getNextPtr(), valueMap);
+        }
         auto ptr = LLVM::LLVMPointerType::get(b.getContext());
         auto preg = fullPregVecType(b.getContext());
         bool packed = storeOp.getStoreDist() && storeOp.getStoreDist()->getStoreDist() == ::StoreDist::pack_b64;
@@ -6761,6 +6851,61 @@ static LogicalResult lowerMulsCast(
     return success();
 }
 
+static LogicalResult lowerComplexArithmetic(
+    Operation& op, StringRef mnemonic, Type element, ValueRange operands, Value mask, OpBuilder& b, ModuleOp module,
+    DenseMap<Value, Value>& valueMap, AutoFullPredicateCache& fullMasks, ValueRange scalars = {})
+{
+    Location loc = op.getLoc();
+    bool wide = isa<::tla::VectorSSAx2Type>(operands.front().getType());
+    bool magnitude = mnemonic == "abs";
+    auto component = deriveVecCtxForElement(getComplexComponentType(element));
+    if (failed(component))
+        return op.emitOpError("cannot derive the complex component register type");
+    SmallVector<Value> arguments;
+    for (Value operand : operands) {
+        Value reg = valueMap.lookup(operand);
+        if (!reg)
+            return op.emitOpError("requires complex operands defined in the SIMD helper");
+        if (wide) {
+            arguments.push_back(b.create<LLVM::ExtractValueOp>(loc, reg, 0));
+            arguments.push_back(b.create<LLVM::ExtractValueOp>(loc, reg, 1));
+        } else {
+            arguments.push_back(reg);
+        }
+    }
+    for (Value scalar : scalars) {
+        Value mapped = lookupOrCloneScalarValue(b, scalar, valueMap);
+        if (!mapped)
+            return op.emitOpError("could not map a complex scalar component");
+        arguments.push_back(mapped);
+    }
+    int64_t lanes = (wide ? 512 : 256) / elementStorageBytes(element);
+    Value preg = mask ? valueMap.lookup(mask) : fullMasks.get(loc, lanes);
+    if (!preg)
+        return op.emitOpError("requires a mask defined in the SIMD helper");
+    arguments.push_back(castMaskToPregType(b, loc, preg, fullPregVecType(b.getContext())));
+
+    auto symbol =
+        ("tla_complex_" + mnemonic + (wide ? "_x2_" : "_") + (component->elementType.isF16() ? "f16" : "f32")).str();
+    if (!wide || magnitude) {
+        SmallVector<Type> types(ValueRange(arguments).getTypes());
+        auto callee = getOrCreateInlineAivLibraryCall(module, loc, types, component->vecType, symbol);
+        valueMap[op.getResult(0)] = b.create<func::CallOp>(loc, callee, arguments).getResult(0);
+        return success();
+    }
+
+    Type pairType = LLVM::LLVMStructType::getLiteral(b.getContext(), {component->vecType, component->vecType});
+    auto ptrType = LLVM::LLVMPointerType::get(b.getContext());
+    Value one = b.create<LLVM::ConstantOp>(loc, b.getI64Type(), b.getI64IntegerAttr(1));
+    Value slot = b.create<LLVM::AllocaOp>(loc, ptrType, pairType, one, /*alignment=*/256);
+    arguments.push_back(slot);
+    SmallVector<Type> types(ValueRange(arguments).getTypes());
+    auto callee = getOrCreateMaskTransferCall(module, loc, symbol, types, {});
+    b.create<func::CallOp>(loc, callee, arguments);
+    valueMap[op.getResult(0)] = b.create<LLVM::LoadOp>(loc, pairType, slot);
+    return success();
+}
+
 static LogicalResult lowerNestedVectorOp(
     Operation& op, OpBuilder& b, ModuleOp module, DenseMap<Value, Value>& valueMap, AutoFullPredicateCache& fullMasks,
     AddrRegPlan& addrPlan)
@@ -6770,9 +6915,29 @@ static LogicalResult lowerNestedVectorOp(
         auto vec = dyn_cast<::tla::VectorSSAType>(type);
         return vec && getComplexComponentType(vec.getElementType());
     };
+    if (op.getNumOperands() > 0) {
+        Type input = op.getOperand(0).getType();
+        Type element = tlaElementOr(input, input);
+        if (getComplexComponentType(element)) {
+            if (auto abs = dyn_cast<::tla::AbsOp>(op))
+                return lowerComplexArithmetic(
+                    op, "abs", element, op.getOperands().take_front(1), abs.getMask(), b, module, valueMap, fullMasks);
+            if (auto add = dyn_cast<::tla::AddOp>(op))
+                return lowerComplexArithmetic(
+                    op, "add", element, op.getOperands().take_front(2), add.getMask(), b, module, valueMap, fullMasks);
+            if (auto muls = dyn_cast<::tla::ComplexMulsOp>(op))
+                return lowerComplexArithmetic(
+                    op, "muls", element, muls.getSrc(), muls.getMask(), b, module, valueMap, fullMasks,
+                    ValueRange{muls.getReal(), muls.getImag()});
+            if (auto binary = getVectorBinaryInfo(&op); binary && isa<::tla::SubOp, ::tla::MulOp, ::tla::DivOp>(op))
+                return lowerComplexArithmetic(
+                    op, binary->mnemonic, element, op.getOperands().take_front(2), binary->operands.mask, b, module,
+                    valueMap, fullMasks);
+        }
+    }
     if ((llvm::any_of(op.getOperandTypes(), isComplexVector) || llvm::any_of(op.getResultTypes(), isComplexVector)) &&
         !isa<::tla::AddOp, ::tla::BitCastOp, ::tla::FullOp, scf::ForOp, scf::IfOp>(op))
-        return op.emitError("complex VectorSSA supports addition, broadcast and component views");
+        return op.emitError("complex VectorSSA operation is unsupported");
     // Encodings are transported as bytes downstream, but must never silently
     // acquire integer arithmetic semantics. Reinterpret explicitly for bit
     // operations or convert to a native computation dtype first.
@@ -6886,8 +7051,11 @@ static LogicalResult lowerNestedVectorOp(
     if (auto descOp = dyn_cast<::tla::TensorDescOp>(op))
         return materializeTensorDescSubview(descOp, b, valueMap, addrPlan);
 
-    if (auto load = dyn_cast<::tla::LoadX2Op>(op))
+    if (auto load = dyn_cast<::tla::LoadX2Op>(op)) {
+        if (load.getUnaligned())
+            return lowerComplexLoadX2Unaligned(load, b, module, load.getSource(), load.getResult(), {}, valueMap);
         return lowerLoadX2(load, b, load.getSource(), load.getResult(), valueMap);
+    }
     if (auto add = dyn_cast<::tla::AddX2Op>(op))
         return lowerAddX2(add, b, module, valueMap, fullMasks);
     if (auto store = dyn_cast<::tla::StoreX2Op>(op))
@@ -8224,7 +8392,7 @@ public:
                 if (!producedValues.contains(castOp.getSource()))
                     return rewriter.notifyMatchFailure(
                         vecFuncOp, "expected tla.cast source from tla.load or prior compute op");
-            } else if (isa<::tla::AxpyOp, ::tla::SubAbsOp, ::tla::MulsCastOp>(computeOp)) {
+            } else if (isa<::tla::AxpyOp, ::tla::SubAbsOp, ::tla::MulsCastOp, ::tla::ComplexMulsOp>(computeOp)) {
                 for (Value input : computeOp->getOperands()) {
                     if (isRegisterCarrier(input) && !producedValues.contains(input))
                         return rewriter.notifyMatchFailure(

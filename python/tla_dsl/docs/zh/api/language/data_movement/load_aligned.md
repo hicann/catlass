@@ -22,7 +22,7 @@ tla.Tensor.load(params: LoadParams | None = None, *, mask: MaskSSA | None = None
 
 从已经按该 `load_dist` 要求对齐的 UB 地址，把数据读进一个或两个向量寄存器。省略 `params` 就是 `DIST_NORM`：按元素连续读，结果长度跟着 tile 的 `origin_shape`。`Int64` / `UInt64` 在 `POST_MODE_NORMAL` 下的 `DIST_NORM` 载入，未指定 `length` 时要求 tile 为 32 个元素，指定 `length=tla.arch.VLx2` 时要求 64 个元素。
 
-复数对齐载入使用一维连续 `RowMajor` tile，配置 `DIST_NORM` 和 `POST_MODE_NORMAL`。2 VL 使用 `NormalLoadParams(length=tla.arch.VLx2)`，512 字节的 tile 包含 128 个 `ComplexFloat16` 或 64 个 `ComplexFloat32` 元素。[复数寄存器布局](../../../kernel_development/core_concepts/reg_tensor.md#复数寄存器布局) · [复数写回](store_aligned.md)
+复数对齐载入使用一维连续 `RowMajor` tile。`DIST_NORM` 在 1 VL 和 2 VL 均支持 `POST_MODE_NORMAL` 和 `POST_MODE_UPDATE`。2 VL 使用 `NormalLoadParams(length=tla.arch.VLx2)`，载入 128 个 `ComplexFloat16` 或 64 个 `ComplexFloat32` 元素。UPDATE 步长换算为字节后须为 32 的倍数。1 VL 的 `ComplexFloat16` 还支持 `DIST_BLK`、`DIST_BRC_B32`、`DIST_E2B_B32` 和 `DIST_UNPACK_B32`。`ComplexFloat32` 在 NORMAL 模式提供按原字节搬运的 `DIST_BLK` 等价路径。分布载入返回一个满宽寄存器。[复数寄存器布局](../../../kernel_development/core_concepts/reg_tensor.md#复数寄存器布局) · [复数写回](store_aligned.md)
 
 ## 参数
 

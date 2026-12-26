@@ -6,7 +6,7 @@
 
 // SINGLE-LABEL: func.func private @vector_region
 // SINGLE: "hivm_regbaseintrins.intr.hivm.vintlv"
-// SINGLE: "hivm_regbaseintrins.intr.hivm.vadd.s.x"
+// SINGLE: call @tla_complex_add_f32
 // SINGLE-NOT: "hivm_regbaseintrins.intr.hivm.vadd.s.x"
 
 // DOUBLE-LABEL: func.func private @vector_region

@@ -15,7 +15,43 @@
 
 #include "vector_reg_utils.h"
 
+template <typename Complex, typename Component, bool Unaligned>
+__aiv__ __attribute__((always_inline)) void storeComplexX2(
+    __ubuf__ Complex* dest, VectorReg<Component> real, VectorReg<Component> imag, int32_t count, ave_preg preg)
+{
+    using namespace AscendC::Reg;
+    RegTensor<Complex, RegTraitNumTwo> pair;
+    reinterpret_cast<VectorReg<Component>&>(pair.reg[0]) = real;
+    reinterpret_cast<VectorReg<Component>&>(pair.reg[1]) = imag;
+    if constexpr (Unaligned) {
+        UnalignRegForStore ureg;
+        StoreUnAlign(dest, pair, ureg, static_cast<uint32_t>(count));
+        auto componentDest = reinterpret_cast<__ubuf__ Component*>(dest);
+        StoreUnAlignPost<Component, PostLiteral::POST_MODE_NORMAL>(componentDest, ureg, 0);
+    } else {
+        auto mask = convertAVEPregToVecBool(preg);
+        StoreAlign<Complex, PostLiteral::POST_MODE_UPDATE>(dest, pair, count, mask);
+    }
+}
+
 extern "C" {
+
+#define TLA_COMPLEX_STORE_X2(dtype, component, suffix)                                                            \
+    __aiv__ __attribute__((always_inline)) void tla_store_complex_x2_unaligned_##suffix(                          \
+        __ubuf__ dtype* dest, VectorReg<component> real, VectorReg<component> imag, int32_t count, ave_preg mask) \
+    {                                                                                                             \
+        storeComplexX2<dtype, component, true>(dest, real, imag, count, mask);                                    \
+    }                                                                                                             \
+    __aiv__ __attribute__((always_inline)) void tla_store_complex_x2_update_##suffix(                             \
+        __ubuf__ dtype* dest, VectorReg<component> real, VectorReg<component> imag, int32_t count, ave_preg mask) \
+    {                                                                                                             \
+        storeComplexX2<dtype, component, false>(dest, real, imag, count, mask);                                   \
+    }
+
+TLA_COMPLEX_STORE_X2(complex32, half, f16)
+TLA_COMPLEX_STORE_X2(complex64, float, f32)
+
+#undef TLA_COMPLEX_STORE_X2
 
 // store with block stride
 // strideConfig[31:16] = (uint16_t)block_stride

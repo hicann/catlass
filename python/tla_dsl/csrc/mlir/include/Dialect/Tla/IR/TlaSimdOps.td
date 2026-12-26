@@ -682,6 +682,20 @@ def Tla_MulsOp : Tla_VectorScalarBinaryOp<"muls",
     "Element-wise multiply of VectorSSA values by a scalar.",
     AnyTypeOf<[Tla_VectorSSAType, Tla_VectorSSAx2Type]>>;
 
+def Tla_ComplexMulsOp : Tla_Op<"complex_muls", [Pure]> {
+  let summary = "Multiply a complex vector by a complex scalar";
+  let arguments = (ins AnyTypeOf<[Tla_VectorSSAType, Tla_VectorSSAx2Type]>:$src,
+                       AnyTypeOf<[F16, F32]>:$real, AnyTypeOf<[F16, F32]>:$imag,
+                       Optional<Tla_MaskSSAType>:$mask);
+  let results = (outs AnyTypeOf<[Tla_VectorSSAType, Tla_VectorSSAx2Type]>:$result);
+  let assemblyFormat = [{
+    $src `,` $real `,` $imag (`mask` $mask^)? attr-dict `:`
+    qualified(type($src)) `,` type($real) `,` type($imag)
+    (`mask` qualified(type($mask))^)? `->` qualified(type($result))
+  }];
+  let hasVerifier = 1;
+}
+
 def Tla_MaxsOp : Tla_VectorScalarBinaryOp<"maxs",
     "Vector-scalar maximum on VectorSSA values",
     "Element-wise maximum of VectorSSA values and a scalar.">;
@@ -877,7 +891,10 @@ def Tla_SqrtOp : Tla_VectorUnaryOp<"sqrt",
 
 def Tla_AbsOp : Tla_VectorUnaryOp<"abs",
     "Vector absolute value on VectorSSA values",
-    "Element-wise absolute value on VectorSSA values.">;
+    "Element-wise absolute value or complex magnitude on VectorSSA values."> {
+  let arguments = (ins AnyTypeOf<[Tla_VectorSSAType, Tla_VectorSSAx2Type]>:$operand,
+                       Optional<Tla_MaskSSAType>:$mask);
+}
 
 def Tla_ReluOp : Tla_VectorUnaryOp<"relu",
     "ReLU on VectorSSA values",
@@ -892,10 +909,10 @@ def Tla_NegOp : Tla_VectorUnaryOp<"neg",
 
 def Tla_LoadX2Op : Tla_Op<"load_x2", []> {
   let summary = "Load a full register pair from a contiguous UB tile.";
-  let arguments = (ins Tla_TensorType:$source,
+  let arguments = (ins Tla_TensorType:$source, Optional<AnyType>:$stride, UnitAttr:$unaligned,
                        OptionalAttr<Tla_AddrModeAttr>:$addr_mode);
   let results = (outs Tla_VectorSSAx2Type:$result);
-  let assemblyFormat = "$source attr-dict `:` type($source) `->` qualified(type($result))";
+  let assemblyFormat = "$source (`stride` $stride^ `:` type($stride))? attr-dict `:` type($source) `->` qualified(type($result))";
   let hasVerifier = 1;
 }
 
@@ -915,10 +932,10 @@ def Tla_AddX2Op : Tla_Op<"add_x2", [Pure]> {
 def Tla_StoreX2Op : Tla_Op<"store_x2", []> {
   let summary = "Store a masked register pair to a contiguous UB tile.";
   let arguments = (ins Tla_TensorType:$dest, Tla_VectorSSAx2Type:$source, Tla_MaskSSAType:$mask,
-                       UnitAttr:$packed,
+                       Optional<AnyType>:$stride, UnitAttr:$packed, UnitAttr:$unaligned,
                        OptionalAttr<Tla_AddrModeAttr>:$addr_mode);
   let assemblyFormat = [{
-    $dest `,` $source `mask` $mask attr-dict `:`
+    $dest `,` $source `mask` $mask (`stride` $stride^ `:` type($stride))? attr-dict `:`
     type($dest) `,` qualified(type($source)) `mask` qualified(type($mask))
   }];
   let hasVerifier = 1;
@@ -1094,13 +1111,15 @@ def Tla_LoadUpdateOp : Tla_Op<"load_update", [AttrSizedOperandSegments]> {
       the hardware pointer.
 
     The frontend builds a coord-0 tile from the pointer and yields the tile.
-    UnAlign UPDATE is not this op.
+    For a complex register pair, ``unaligned`` uses a self-contained
+    unaligned transfer and returns the next window pointer.
   }];
   let arguments = (ins Tla_TensorType:$source,
                        Tla_IntegerOrIndexType:$post_update_stride,
                        Optional<Tla_IntegerOrIndexType>:$block_stride,
                        Optional<Tla_MaskSSAType>:$mask,
-                       OptionalAttr<Tla_LoadDistAttr>:$load_dist);
+                       OptionalAttr<Tla_LoadDistAttr>:$load_dist,
+                       UnitAttr:$unaligned);
   let results = (outs AnyTypeOf<[Tla_VectorSSAType, Tla_VectorSSAx2Type, Tla_MaskSSAType]>:$result,
                       Optional<Tla_VectorSSAType>:$result2,
                       Tla_PtrType:$next_ptr);
@@ -1134,7 +1153,8 @@ def Tla_StoreUpdateOp : Tla_Op<"store_update", [AttrSizedOperandSegments]> {
       an AIV bc that returns the hardware pointer.
 
     The frontend builds a coord-0 tile from the pointer and yields the tile.
-    UnAlign UPDATE is not this op.
+    For a complex register pair, ``unaligned`` uses a self-contained
+    unaligned transfer and returns the next window pointer.
   }];
   let arguments = (ins Tla_TensorType:$dest,
                        AnyTypeOf<[Tla_VectorSSAType, Tla_VectorSSAx2Type, Tla_MaskSSAType]>:$source,
@@ -1142,7 +1162,8 @@ def Tla_StoreUpdateOp : Tla_Op<"store_update", [AttrSizedOperandSegments]> {
                        Optional<Tla_MaskSSAType>:$mask,
                        Optional<Tla_IntegerOrIndexType>:$block_stride,
                        Optional<Tla_VectorSSAType>:$source2,
-                       OptionalAttr<Tla_StoreDistAttr>:$store_dist);
+                       OptionalAttr<Tla_StoreDistAttr>:$store_dist,
+                       UnitAttr:$unaligned);
   let results = (outs Tla_PtrType:$next_ptr);
   let assemblyFormat = [{
     $dest `,` $source (`,` $source2^)? `post_update_stride` $post_update_stride

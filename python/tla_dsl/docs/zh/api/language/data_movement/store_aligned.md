@@ -22,7 +22,7 @@ tla.Tensor.store(value: VectorSSA | MaskSSA | tuple[VectorSSA, VectorSSA], param
 
 把向量写到按该 `store_dist` 要求对齐的 UB。省略 `params` 就是 `DIST_NORM`。
 
-复数对齐写回使用与源同类型的一维连续 `RowMajor` UB tile，配置 `DIST_NORM` 和 `POST_MODE_NORMAL`。1 VL 按静态有效长度写回。2 VL 将实部和虚部重新交错后写回 UB，tile 包含 128 个 `ComplexFloat16` 或 64 个 `ComplexFloat32` 元素。显式 `mask` 按复数元素计数，分别需要 128 或 64 个 lane。省略时所有 lane 均有效。[复数寄存器布局](../../../kernel_development/core_concepts/reg_tensor.md#复数寄存器布局)
+复数对齐写回使用 `DIST_NORM`，目标为与源同类型的一维连续 `RowMajor` UB tile。1 VL 和 2 VL 均支持 NORMAL 和 UPDATE。掩码的一个 lane 对应一个复数元素。省略掩码时，1 VL 按静态有效长度写回，2 VL 启用所有 lane。2 VL 将两个分量寄存器重新交错，写回 128 个 `ComplexFloat16` 或 64 个 `ComplexFloat32` 元素。2 VL UPDATE 的步长换算为字节后须为 32 的倍数。第二组的起始偏移为步长与单寄存器元素容量中的较小值。[复数寄存器布局](../../../kernel_development/core_concepts/reg_tensor.md#复数寄存器布局)
 
 ## 参数
 

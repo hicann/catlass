@@ -1,0 +1,38 @@
+// RUN: split-file %s %t
+// RUN: %python %t/emit.py %tla_lit_src ComplexFloat16 sub single | %tla_compile - -o - | %filecheck %s --check-prefix=SUB
+// RUN: %python %t/emit.py %tla_lit_src ComplexFloat32 mul double | %tla_compile - -o - | %filecheck %s --check-prefix=MUL
+// RUN: %python %t/emit.py %tla_lit_src ComplexFloat16 mul single vs | %tla_compile - -o - | %filecheck %s --check-prefix=MULS16
+// RUN: %python %t/emit.py %tla_lit_src ComplexFloat16 mul double sv | %tla_compile - -o - | %filecheck %s --check-prefix=MULS16X2
+// RUN: %python %t/emit.py %tla_lit_src ComplexFloat32 mul single sv | %tla_compile - -o - | %filecheck %s --check-prefix=MULS32
+// RUN: %python %t/emit.py %tla_lit_src ComplexFloat32 mul double vs | %tla_compile - -o - | %filecheck %s --check-prefix=MULS32X2
+// RUN: %python %t/emit.py %tla_lit_src ComplexFloat32 div single | %tla_compile - -o - | %filecheck %s --check-prefix=DIV
+// RUN: %python %t/emit.py %tla_lit_src ComplexFloat16 abs double | %tla_compile - -o - | %filecheck %s --check-prefix=ABS
+
+// SUB: call @tla_complex_sub_f16
+// MUL: call @tla_complex_mul_x2_f32
+// MULS16: call @tla_complex_muls_f16{{.*}} : (vector<128xf16>, f16, f16,
+// MULS16X2: call @tla_complex_muls_x2_f16{{.*}} : (vector<128xf16>, vector<128xf16>, f16, f16,
+// MULS32: call @tla_complex_muls_f32{{.*}} : (vector<64xf32>, f32, f32,
+// MULS32X2: call @tla_complex_muls_x2_f32{{.*}} : (vector<64xf32>, vector<64xf32>, f32, f32,
+// DIV: call @tla_complex_div_f32
+// ABS: call @tla_complex_abs_x2_f16
+
+//--- emit.py
+import sys
+from pathlib import Path
+
+import catlass.tla as tla
+
+sys.path.insert(0, str(Path(sys.argv[1]).parent))
+from end_to_end.complex_add import complex_arithmetic_kernel
+
+dtype = getattr(tla, sys.argv[2])
+op = sys.argv[3]
+wide = sys.argv[4] == "double"
+form = sys.argv[5] if len(sys.argv) > 5 else "vv"
+length = tla.arch.VLx2 if wide else None
+size = (4096 if wide else 2048) // dtype.width
+component = tla.Float16 if dtype is tla.ComplexFloat16 else tla.Float32
+src = tla.make_fake_tensor(dtype, (size,), (1,), layout_tag=tla.arch.RowMajor)
+dst = tla.make_fake_tensor(component if op == "abs" else dtype, (size,), (1,), layout_tag=tla.arch.RowMajor)
+print(complex_arithmetic_kernel.dump_mlir(type_args=(src, src, dst, op, length, form, 3, component(1.25), component(-0.5))))

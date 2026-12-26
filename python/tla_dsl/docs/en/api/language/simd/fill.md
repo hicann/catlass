@@ -18,7 +18,7 @@ Constant fill and lane-index sequence construction.
 
 | Symbol | Description |
 |--------|-------------|
-| [`tla.full`](#tlafull) | Fill a vector SSA with a scalar, or broadcast lane 0 of a vector register. |
+| [`tla.full`](#tlafull) | Fill a vector SSA with a scalar, or broadcast lane 0 of a supported register source. |
 | [`tla.arange`](#tlaarange) | Create a monotonically increasing or decreasing 1-D vector SSA (`base` + `order`). |
 
 ## `tla.full`
@@ -27,7 +27,7 @@ Constant fill and lane-index sequence construction.
 
 Description:
 
-Fill a vector SSA with a scalar, or broadcast lane 0 of a vector register.
+Fill a vector SSA with a scalar, or broadcast lane 0 of a supported register source.
 With `length=tla.arch.VLx2`, broadcast into a register pair.
 
 Prototype:
@@ -40,7 +40,7 @@ Parameters:
 
 - `length` (`_Sentinel | None`): `tla.arch.VLx2` broadcasts into a register pair. Optional, default `None`.
 - `value` (`bool | int | float | Numeric | VectorSSA`): Fill constant, a
-  runtime scalar SSA, or a vector register whose lane 0 is broadcast. Required.
+  runtime scalar SSA, or a supported vector SSA to broadcast. Required.
 - `dtype` (`type[Numeric]`): Vector element type. Required. Supported:
   Bool, i8/u8, i16/u16, i32/u32, i64/u64, f16, bf16, f32, f8e4m3fn,
   f8e5m2, f8e8m0, hif8, f4e2m1x2, f4e1m2x2, `ComplexFloat16`, and `ComplexFloat32`.
@@ -50,11 +50,11 @@ Parameters:
 Constraints:
 
 - With `length=tla.arch.VLx2` and `dtype` of `Int64` or `UInt64`, the input can be a matching scalar, an in-range integer literal, or a matching register pair. A register source broadcasts element 0. An explicit mask has 64 lanes.
-- A complex result takes a scalar of the same dtype. A supplied mask has one lane per complex element. For `ComplexFloat16`, the mask has 64 lanes in 1 VL and 128 lanes in 2 VL. For `ComplexFloat32`, the widths are 32 and 64 lanes respectively. [Complex register layout](../../../kernel_development/core_concepts/reg_tensor.md#complex-register-layout)
+- A complex result takes a scalar of the same dtype or broadcasts lane 0 of a matching register or register pair. A supplied mask has one lane per complex element. For `ComplexFloat16`, the mask has 64 lanes in 1 VL and 128 lanes in 2 VL. For `ComplexFloat32`, the widths are 32 and 64 lanes respectively. [Complex register layout](../../../kernel_development/core_concepts/reg_tensor.md#complex-register-layout)
 - Must be called inside a `@tla.kernel`-decorated kernel function.
 - Must be called inside `tla.vec.func(mode="simd")`; `value` must be a
   Python scalar literal, a host `Numeric`, a runtime scalar SSA (e.g. a
-  kernel scalar argument or a tensor element read), or a VectorSSA.
+  kernel scalar argument or a tensor element read), or a supported vector SSA.
 - A runtime scalar must be the element type or its broadcast carrier:
   Bool/hif8/e8m0/fp4x2 broadcast an i8 byte, and unsigned broadcasts the
   same-width signless integer. Complex scalars supply real and imaginary components.
@@ -71,11 +71,10 @@ Constraints:
   values rather than rounding them. Pass an already-rounded value
   (for example 0.125), or a runtime scalar that was converted
   explicitly.
-- 64-bit broadcasts lower through linked bitcode helpers.
-- A vector `value` keeps lane 0 only: every result lane takes that lane
-  and the other source lanes are ignored; its element type must match
-  `dtype`.
+- 64-bit broadcasts lower through linked bitcode helpers. A 64-bit integer fragment source needs a 64-bit reduction, which `tla.reduce` does not support yet.
+- A vector `value` keeps lane 0 only: every result lane takes that lane and the other source lanes are ignored; its element type must match `dtype`.
 - Without `length`, an `i64` / `u64` vector `value` must be a full register (32 lanes).
+- An ordinary single-VL vector source must have exactly one valid lane and match `dtype`. A complex register source must have at least one valid lane.
 - `mask`, when given, must match the result element type.
 
 Example:

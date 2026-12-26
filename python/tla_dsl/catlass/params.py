@@ -303,10 +303,9 @@ class NormalStoreParams(StoreParams):
     by ``tile_extent`` (``origin_shape``). An explicit stride controls the
     address advance. An explicit ``0`` keeps the current address.
 
-    For double-VL ``DIST_NORM`` UPDATE, the second 32-element group starts at
-    ``min(post_update_stride, 32)`` elements from the destination address,
-    using the effective stride. The second group can overwrite elements from
-    the first group when their enabled lanes overlap.
+    For double-VL ``DIST_NORM`` UPDATE, the second group starts at the lesser
+    of the effective stride and the number of elements in one VL. The second
+    group can overwrite elements from the first group when their enabled lanes overlap.
 
     Integer double-VL SIMD is not recommended with CANN toolkit 9.2.0.
     """
@@ -408,8 +407,7 @@ class NormalLoadParams(LoadParams):
 
     ``length=tla.arch.VLx2`` returns a ``VectorSSA[dtype, 2]`` from a static,
     contiguous 512-byte UB tile of Int64, UInt64, ComplexFloat16 or ComplexFloat32 with
-    ``DIST_NORM``. Integer UPDATE mode returns the register pair and the next
-    tile. Complex double-VL loads use NORMAL mode. The default length,
+    ``DIST_NORM``. UPDATE mode returns the register pair and the next tile. The default length,
     ``None``, selects the single-VL ``VectorSSA``.
     Integer double-VL SIMD is not recommended with CANN toolkit 9.2.0.
     """
@@ -433,6 +431,8 @@ class UnalignLoadParams(LoadParams):
     Returns ``(vector, next_tile)`` (next tile from the HW post-update pointer).
     `DIST_DINTLV_B8/B16/B32` in UPDATE mode return a vector pair and extend
     the effective stride range to ``[0, 2 * VL]``.
+    With ``length=tla.arch.VLx2``, a complex ``DIST_NORM`` load uses a full
+    512-byte UB window and counts the UPDATE stride in complex elements.
     """
 
     post_mode: str = PostMode.POST_MODE_NORMAL

@@ -22,7 +22,7 @@ Shared description and constraints are in [tla.Tensor.load](index.md#tla-tensor-
 
 Read data into one or two vector registers from a UB address that is already aligned as this `load_dist` requires. Omitting `params` is `DIST_NORM`: read contiguous elements, and the result length follows the tile's `origin_shape`. A `DIST_NORM` load of `Int64` / `UInt64` in `POST_MODE_NORMAL` requires a 32-element tile without `length`, and a 64-element tile with `length=tla.arch.VLx2`.
 
-Aligned complex loads use a contiguous rank-1 `RowMajor` tile with `DIST_NORM` and `POST_MODE_NORMAL`. For 2 VL, use `NormalLoadParams(length=tla.arch.VLx2)` and a 512-byte tile of 128 `ComplexFloat16` or 64 `ComplexFloat32` elements. [Complex register layout](../../../kernel_development/core_concepts/reg_tensor.md#complex-register-layout) · [Complex stores](store_aligned.md)
+Complex loads use a contiguous rank-1 `RowMajor` tile. `DIST_NORM` supports `POST_MODE_NORMAL` and `POST_MODE_UPDATE` at either register length. At 2 VL, `NormalLoadParams(length=tla.arch.VLx2)` reads 128 `ComplexFloat16` or 64 `ComplexFloat32` elements, and the byte stride for UPDATE must be a multiple of 32. At 1 VL, `ComplexFloat16` also supports `DIST_BLK`, `DIST_BRC_B32`, `DIST_E2B_B32` and `DIST_UNPACK_B32`. `ComplexFloat32` supports a byte-equivalent `DIST_BLK` in NORMAL mode. Distributed loads return one full register. [Complex register layout](../../../kernel_development/core_concepts/reg_tensor.md#complex-register-layout) · [Complex stores](store_aligned.md)
 
 ## Parameters
 

@@ -51,7 +51,8 @@ LogicalResult lowerComplexComponentDescriptor(
     if (!address)
         return op->emitOpError("complex tensor descriptor requires a memref or pointer base");
 
-    Type component = getComplexComponentType(desc.elementType);
+    Type component = cast<::tla::TlaTensorType>(op->getResult(0).getType()).getPtr().getPointee();
+    bool expandsComponents = component == getComplexComponentType(desc.elementType);
     auto ptr =
         ::tla::PtrType::get(builder.getContext(), component, logicalPtr.getAddrspace(), logicalPtr.getAlignment());
     desc.base = builder.create<::tla::IntToPtrOp>(loc, ptr, castValueToI64(builder, loc, address));
@@ -60,6 +61,8 @@ LogicalResult lowerComplexComponentDescriptor(
     desc.bridgedBaseMemrefType =
         MemRefType::get({ShapedType::kDynamic}, component, AffineMap{}, originalMemref.getMemorySpace());
     desc.elementType = component;
+    if (!expandsComponents)
+        return success();
     Value two = builder.create<arith::ConstantIndexOp>(loc, 2);
     auto doubleIndex = [&](Value value) { return builder.createOrFold<arith::MulIOp>(loc, value, two); };
     desc.shape[1] = doubleIndex(desc.shape[1]);

@@ -1,0 +1,38 @@
+// RUN: split-file %s %t
+// RUN: %python %t/emit.py %tla_lit_src ComplexFloat16 update double | %tla_compile - -o - | %filecheck %s --check-prefix=UPDATE -DSTEP=128 -DSTORAGE=i32
+// RUN: %python %t/emit.py %tla_lit_src ComplexFloat32 update double | %tla_compile - -o - | %filecheck %s --check-prefix=UPDATE -DSTEP=64 -DSTORAGE=i64
+// RUN: %python %t/emit.py %tla_lit_src ComplexFloat16 unaligned_update double | %tla_compile - -o - | %filecheck %s --check-prefix=UNALIGN -DSTEP=128 -DSTORAGE=i32
+// RUN: %python %t/emit.py %tla_lit_src ComplexFloat32 unaligned_update double | %tla_compile - -o - | %filecheck %s --check-prefix=UNALIGN -DSTEP=64 -DSTORAGE=i64
+
+// UPDATE: cf.br ^bb[[LOOP:[0-9]+]]
+// UPDATE: cf.cond_br
+// UPDATE: "hivm_regbaseintrins.intr.hivm.vldsx2.v{{128f16|64f32}}"
+// UPDATE: llvm.getelementptr %{{[0-9]+\[}}[[STEP]]] : (!llvm.ptr<6>) -> !llvm.ptr<6>, [[STORAGE]]
+// UPDATE: call @tla_store_complex_x2_update_f{{16|32}}
+// UPDATE: llvm.getelementptr %{{[0-9]+\[}}[[STEP]]] : (!llvm.ptr<6>) -> !llvm.ptr<6>, [[STORAGE]]
+// UPDATE: cf.br ^bb[[LOOP]]
+// UNALIGN: cf.br ^bb[[LOOP:[0-9]+]]
+// UNALIGN: cf.cond_br
+// UNALIGN: call @tla_load_complex_x2_unaligned_f{{16|32}}
+// UNALIGN: llvm.getelementptr %{{[0-9]+\[}}[[STEP]]] : (!llvm.ptr<6>) -> !llvm.ptr<6>, [[STORAGE]]
+// UNALIGN: call @tla_store_complex_x2_unaligned_f{{16|32}}
+// UNALIGN: llvm.getelementptr %{{[0-9]+\[}}[[STEP]]] : (!llvm.ptr<6>) -> !llvm.ptr<6>, [[STORAGE]]
+// UNALIGN: cf.br ^bb[[LOOP]]
+
+//--- emit.py
+import sys
+from pathlib import Path
+
+import catlass.tla as tla
+
+sys.path.insert(0, str(Path(sys.argv[1]).parent))
+from end_to_end.complex_register_transfer import complex_transfer_kernel
+
+dtype = getattr(tla, sys.argv[2])
+op = sys.argv[3]
+wide = sys.argv[4] == "double"
+length = tla.arch.VLx2 if wide else None
+size = (4096 if wide else 2048) // dtype.width
+span = (3 if op == "unaligned_update" else 2) * size
+tile = tla.make_fake_tensor(dtype, (span,), (1,), layout_tag=tla.arch.RowMajor)
+print(complex_transfer_kernel.dump_mlir(type_args=(tile, tile, length, "norm", op)))

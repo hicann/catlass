@@ -22,6 +22,8 @@ Shared description and constraints are in [tla.Tensor.load](index.md#tla-tensor-
 
 Use this section when the source UB address does not meet the alignment required by an aligned load. A single register defaults to `DIST_NORM`. `DIST_DINTLV_B8` / `B16` / `B32` is a two-path move-in, and `post_mode` must be set to `POST_MODE_UPDATE` at the same time. A `DIST_NORM` load of `Int64` / `UInt64` in `POST_MODE_NORMAL` requires a 32-element tile without `length`, and a 64-element tile with `length=tla.arch.VLx2`.
 
+Complex `DIST_NORM` supports 1 VL and 2 VL in NORMAL and UPDATE. A 2 VL window contains 128 `ComplexFloat16` or 64 `ComplexFloat32` elements. In UPDATE mode the stride is in complex elements, within one register capacity for 1 VL or two for 2 VL. Only the prefix covered by the stride has valid data. [Complex register layout](../../../kernel_development/core_concepts/reg_tensor.md#complex-register-layout)
+
 ## Parameters
 
 - `params` (positional, required): `tla.params.UnalignLoadParams`. Fields are in the table "tla.params.UnalignLoadParams".
@@ -38,6 +40,7 @@ Table: `tla.params.UnalignLoadParams`
 | `post_update_stride` | `Any` | `None` | Meaningful only when `post_mode` is `POST_MODE_UPDATE`. Omitting it, or passing `None`, advances by `origin_shape`. An explicit `0` stays at the current address and has zero valid lanes. A valid stride is counted in elements: `[0, VL]` for one path, and `[0, 2 * VL]` for two paths. `VL` is the number of elements one 256-byte register can hold. |
 | `length` | `_Sentinel \| None` | `None` | `None` selects one VL. `tla.arch.VLx2` is only used with `DIST_NORM` and loads a register pair from a contiguous 64-element `Int64` or `UInt64` window. |
 | `addr_mode` | `tla.params.AddrMode` | `AddrMode.NORMAL` | `AddrMode.AREG` supports `POST_MODE_NORMAL` and `POST_MODE_UPDATE`. See [addressing rules](index.md#addr-mode). |
+| `length` | `_Sentinel \| None` | `None` | `None` selects one VL. `tla.arch.VLx2` is only used with `DIST_NORM` and loads a register pair from either a contiguous 64-element `Int64` or `UInt64` window or a full-width complex window. |
 
 ## Constraints
 

@@ -74,6 +74,145 @@ TLA_REG_UNARY(neg, int64_t, i64, Neg)
 TLA_REG_BINARY(max, uint64_t, u64, Max)
 TLA_REG_SCALAR(maxs, uint64_t, u64, Max)
 
+// The CATLASS ABI uses component vectors for both interleaved 1 VL values and
+// the real and imaginary registers of a 2 VL value.
+template <typename Component>
+struct ComplexRegisterPair {
+    VectorReg<Component> real;
+    VectorReg<Component> imag;
+};
+
+template <typename Complex, typename Component, const RegTrait& Trait, auto Op>
+__aiv__ __attribute__((always_inline)) void complexBinary(
+    RegTensor<Complex, Trait>& result, VectorReg<Component> lhs0, VectorReg<Component> rhs0, ave_preg preg,
+    VectorReg<Component> lhs1 = {}, VectorReg<Component> rhs1 = {})
+{
+    RegTensor<Complex, Trait> lhs, rhs;
+    reinterpret_cast<VectorReg<Component>&>(lhs.reg[0]) = lhs0;
+    reinterpret_cast<VectorReg<Component>&>(rhs.reg[0]) = rhs0;
+    if constexpr (Trait.REG_NUM == 2) {
+        reinterpret_cast<VectorReg<Component>&>(lhs.reg[1]) = lhs1;
+        reinterpret_cast<VectorReg<Component>&>(rhs.reg[1]) = rhs1;
+    }
+    auto mask = convertAVEPregToVecBool(preg);
+    Op(result, lhs, rhs, mask);
+    using Register = RegTensor<Complex, Trait>;
+    if constexpr (Op == static_cast<decltype(Op)>(Div<DefaultType, MaskMergeMode::ZEROING, Register>)) {
+        // The SDK's complex Div can evaluate its second branch on inactive
+        // lanes. Apply the original logical predicate to the returned bits.
+        auto active = convertAVEPregToVecBool(preg);
+        RegTensor<Component> zero;
+        Duplicate(zero, static_cast<Component>(0));
+        if constexpr (Trait.REG_NUM == 1) {
+            RegTensor<Complex> packedZero;
+            reinterpret_cast<VectorReg<Component>&>(packedZero.reg[0]) = zero.reg[0];
+            Select(result, result, packedZero, active);
+        } else {
+            auto& real = reinterpret_cast<RegTensor<Component>&>(result.reg[0]);
+            auto& imag = reinterpret_cast<RegTensor<Component>&>(result.reg[1]);
+            Select(real, real, zero, active);
+            Select(imag, imag, zero, active);
+        }
+    }
+}
+
+template <typename Complex, typename Component, const RegTrait& Trait>
+__aiv__ __attribute__((always_inline)) void complexMuls(
+    RegTensor<Complex, Trait>& result, VectorReg<Component> src0, Component real, Component imag, ave_preg preg,
+    VectorReg<Component> src1 = {})
+{
+    RegTensor<Complex, Trait> src;
+    reinterpret_cast<VectorReg<Component>&>(src.reg[0]) = src0;
+    if constexpr (Trait.REG_NUM == 2)
+        reinterpret_cast<VectorReg<Component>&>(src.reg[1]) = src1;
+    auto mask = convertAVEPregToVecBool(preg);
+    Muls(result, src, Complex(real, imag), mask);
+}
+
+template <typename Complex, typename Component, const RegTrait& Trait>
+__aiv__ __attribute__((always_inline)) VectorReg<Component> complexAbs(
+    VectorReg<Component> src0, ave_preg preg, VectorReg<Component> src1 = {})
+{
+    RegTensor<Complex, Trait> src;
+    RegTensor<Component> result;
+    reinterpret_cast<VectorReg<Component>&>(src.reg[0]) = src0;
+    if constexpr (Trait.REG_NUM == 2)
+        reinterpret_cast<VectorReg<Component>&>(src.reg[1]) = src1;
+    auto mask = convertAVEPregToVecBool(preg);
+    Abs(result, src, mask);
+    return result.reg[0];
+}
+
+#define TLA_COMPLEX_BINARY_ONE(name, op, dtype, component, suffix)                                                  \
+    extern "C" __aiv__ __attribute__((always_inline)) VectorReg<component> tla_complex_##name##_##suffix(           \
+        VectorReg<component> lhs, VectorReg<component> rhs, ave_preg mask)                                          \
+    {                                                                                                               \
+        RegTensor<dtype> result;                                                                                    \
+        complexBinary<dtype, component, RegTraitNumOne, op<DefaultType, MaskMergeMode::ZEROING, RegTensor<dtype>>>( \
+            result, lhs, rhs, mask);                                                                                \
+        return reinterpret_cast<VectorReg<component>&>(result.reg[0]);                                              \
+    }
+
+#define TLA_COMPLEX_BINARY(name, op, dtype, component, suffix)                                          \
+    TLA_COMPLEX_BINARY_ONE(name, op, dtype, component, suffix)                                          \
+    extern "C" __aiv__ __attribute__((always_inline)) void tla_complex_##name##_x2_##suffix(            \
+        VectorReg<component> lhsReal, VectorReg<component> lhsImag, VectorReg<component> rhsReal,       \
+        VectorReg<component> rhsImag, ave_preg mask, ComplexRegisterPair<component>* out)               \
+    {                                                                                                   \
+        using Pair = RegTensor<dtype, RegTraitNumTwo>;                                                  \
+        Pair result;                                                                                    \
+        complexBinary<dtype, component, RegTraitNumTwo, op<DefaultType, MaskMergeMode::ZEROING, Pair>>( \
+            result, lhsReal, rhsReal, mask, lhsImag, rhsImag);                                          \
+        out->real = reinterpret_cast<VectorReg<component>&>(result.reg[0]);                             \
+        out->imag = reinterpret_cast<VectorReg<component>&>(result.reg[1]);                             \
+    }
+
+#define TLA_COMPLEX_MULS(dtype, component, suffix)                                                                 \
+    extern "C" __aiv__ __attribute__((always_inline)) VectorReg<component> tla_complex_muls_##suffix(              \
+        VectorReg<component> src, component real, component imag, ave_preg mask)                                   \
+    {                                                                                                              \
+        RegTensor<dtype> result;                                                                                   \
+        complexMuls<dtype, component, RegTraitNumOne>(result, src, real, imag, mask);                              \
+        return reinterpret_cast<VectorReg<component>&>(result.reg[0]);                                             \
+    }                                                                                                              \
+    extern "C" __aiv__ __attribute__((always_inline)) void tla_complex_muls_x2_##suffix(                           \
+        VectorReg<component> srcReal, VectorReg<component> srcImag, component real, component imag, ave_preg mask, \
+        ComplexRegisterPair<component>* out)                                                                       \
+    {                                                                                                              \
+        RegTensor<dtype, RegTraitNumTwo> result;                                                                   \
+        complexMuls<dtype, component, RegTraitNumTwo>(result, srcReal, real, imag, mask, srcImag);                 \
+        out->real = reinterpret_cast<VectorReg<component>&>(result.reg[0]);                                        \
+        out->imag = reinterpret_cast<VectorReg<component>&>(result.reg[1]);                                        \
+    }
+
+TLA_COMPLEX_MULS(complex32, half, f16)
+TLA_COMPLEX_MULS(complex64, float, f32)
+
+#undef TLA_COMPLEX_MULS
+
+#define TLA_COMPLEX_ARITHMETIC(dtype, component, suffix)                                                \
+    TLA_COMPLEX_BINARY_ONE(add, Add, dtype, component, suffix)                                          \
+    TLA_COMPLEX_BINARY(sub, Sub, dtype, component, suffix)                                              \
+    TLA_COMPLEX_BINARY(mul, Mul, dtype, component, suffix)                                              \
+    TLA_COMPLEX_BINARY(div, Div, dtype, component, suffix)                                              \
+    extern "C" __aiv__ __attribute__((always_inline)) VectorReg<component> tla_complex_abs_##suffix(    \
+        VectorReg<component> src, ave_preg mask)                                                        \
+    {                                                                                                   \
+        return complexAbs<dtype, component, RegTraitNumOne>(src, mask);                                 \
+    }                                                                                                   \
+    extern "C" __aiv__ __attribute__((always_inline)) VectorReg<component> tla_complex_abs_x2_##suffix( \
+        VectorReg<component> real, VectorReg<component> imag, ave_preg mask)                            \
+    {                                                                                                   \
+        return complexAbs<dtype, component, RegTraitNumTwo>(real, mask, imag);                          \
+    }
+
+TLA_COMPLEX_ARITHMETIC(complex32, half, f16)
+TLA_COMPLEX_ARITHMETIC(complex64, float, f32)
+
+#undef TLA_COMPLEX_ARITHMETIC
+#undef TLA_COMPLEX_BINARY
+#undef TLA_COMPLEX_BINARY_ONE
+
 extern "C" __aiv__ __attribute__((always_inline)) VectorReg<int64_t> tla_abs_zeroing_i64(
     VectorReg<int64_t> data, ave_preg preg)
 {

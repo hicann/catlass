@@ -18,7 +18,7 @@ Do not regenerate this file from a glossary.
 
 | 符号 | 说明 |
 |------|------|
-| [`tla.full`](#tlafull) | 用标量填充 vector SSA，或将 vector 寄存器的 lane 0 广播到全寄存器。 |
+| [`tla.full`](#tlafull) | 用标量填充 vector SSA，或广播受支持的寄存器源的第 0 个元素。 |
 | [`tla.arange`](#tlaarange) | 创建单调递增或递减的一维 vector SSA（`base` + `order`）。 |
 
 ## `tla.full`
@@ -27,7 +27,7 @@ Do not regenerate this file from a glossary.
 
 功能说明：
 
-用标量填充 vector SSA，或将 vector 寄存器的 lane 0 广播到全寄存器。使用 `length=tla.arch.VLx2` 时，广播到寄存器对。
+用标量填充 vector SSA，或广播受支持的寄存器源的第 0 个元素。使用 `length=tla.arch.VLx2` 时，广播到寄存器对。
 
 函数原型：
 
@@ -39,20 +39,18 @@ tla.full(value: bool | int | float | Numeric | VectorSSA, dtype: type[Numeric], 
 
 - `length`（`_Sentinel | None`）：`tla.arch.VLx2` 将值广播到双 VL 向量。可选，默认 `None`。
 - `value`（`bool | int | float | Numeric | VectorSSA`）：填充常量、运行期
-  标量 SSA，或待广播 lane 0 的 vector 寄存器。必填。
-- `dtype`（`type[Numeric]`）：vector 元素类型。必填。支持 Bool、`i8`/`u8`、
-  `i16`/`u16`、`i32`/`u32`、`i64`/`u64`、`f16`、`bf16`、`f32`、`f8e4m3fn`、
-  `f8e5m2`、`f8e8m0`、`hif8`、`f4e2m1x2`、`f4e1m2x2`、`ComplexFloat16` 和 `ComplexFloat32`。
+  标量 SSA，或受支持的 vector SSA。必填。
+- `dtype`（`type[Numeric]`）：vector 元素类型。必填。支持 Bool、`i8`/`u8`、`i16`/`u16`、`i32`/`u32`、`i64`/`u64`、`f16`、`bf16`、`f32`、`f8e4m3fn`、`f8e5m2`、`f8e8m0`、`hif8`、`f4e2m1x2`、`f4e1m2x2`、`ComplexFloat16` 和 `ComplexFloat32`。
 - `mask`（`MaskSSA | None`）：谓词哪些 lane 被写入。可选；默认写全部 lane。
 
 约束说明：
 
 - 使用 `length=tla.arch.VLx2` 且 `dtype` 为 `Int64` 或 `UInt64` 时，输入可为同类型标量、取值范围内的整数字面量或同类型寄存器对。寄存器源广播第 0 个元素。显式掩码包含 64 个 lane。
-- 复数结果要求传入同类型标量。显式掩码按复数元素计数。`ComplexFloat16` 在 1 VL 和 2 VL 下分别需要 64 和 128 个 lane，`ComplexFloat32` 分别需要 32 和 64 个 lane。[复数寄存器布局](../../../kernel_development/core_concepts/reg_tensor.md#复数寄存器布局)
+- 复数结果接受同类型标量，也可广播同类型寄存器或寄存器对的第 0 个元素。源和结果使用相同的寄存器宽度。显式掩码按复数元素计数。`ComplexFloat16` 在 1 VL 和 2 VL 下分别需要 64 和 128 个 lane，`ComplexFloat32` 分别需要 32 和 64 个 lane。[复数寄存器布局](../../../kernel_development/core_concepts/reg_tensor.md#复数寄存器布局)
 - 须在 `@tla.kernel` 装饰的 kernel 函数体内调用。
 - 须在 `tla.vec.func(mode="simd")` 内调用；`value` 须为 Python 标量字面量、
   Host `Numeric`、运行期标量 SSA（如 kernel 标量实参或 tensor `[]` 取值），
-  或 VectorSSA。运行期标量须为目标元素类型或其广播载体：
+  或受支持的 vector SSA。运行期标量须为目标元素类型或其广播载体：
   Bool、`hif8`、`f8e8m0`、`f4e2m1x2`/`f4e1m2x2` 经 `i8` 字节载体广播，
   无符号整型经同宽 signless 载体广播，复数标量提供实部和虚部分量。对 `f16`/`bf16`
   vector，运行期标量须经 tensor 元素读取（`tensor[i]`）传入，不要把 16 位浮点
@@ -65,10 +63,10 @@ tla.full(value: bool | int | float | Numeric | VectorSSA, dtype: type[Numeric], 
 - `f8e4m3fn` / `f8e5m2` 的 trace-time 标量必须能由目标格式精确表示；前端
   遇到不可精确表示的值会报错，不做舍入。请传入已舍入的值（例如 0.125），
   或传入显式转换后的运行期标量。
-- 64 位广播由链接的 bitcode helper 实现。
-- 当 `value` 为 vector 时只取 lane 0：结果的每个 lane 都取该 lane，源的其余 lane
-  被忽略；它的元素类型须与 `dtype` 一致。
-- 不带 `length` 时，`i64`/`u64` 的向量 `value` 必须是完整的寄存器（32 个 lane）。
+- 64-bit broadcasts lower through linked bitcode helpers. A 64-bit integer fragment source needs a 64-bit reduction, which `tla.reduce` does not support yet.
+- A vector `value` keeps lane 0 only: every result lane takes that lane and the other source lanes are ignored; its element type must match `dtype`.
+- Without `length`, an `i64` / `u64` vector `value` must be a full register (32 lanes).
+- An ordinary single-VL vector source must have exactly one valid lane and match `dtype`. A complex register source must have at least one valid lane.
 - 若提供 `mask`，须与结果元素类型匹配。
 
 调用示例：

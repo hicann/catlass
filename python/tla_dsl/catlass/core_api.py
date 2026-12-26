@@ -8161,14 +8161,18 @@ def _complex_register_type(op_name: str, desc: TlaTensorTypeDescriptor) -> TlaVe
 
 
 def _complex_component_view(
-    value: mlir_ir.Value, desc: TlaTensorTypeDescriptor, loc: mlir_ir.Location | None
+    value: mlir_ir.Value, desc: TlaTensorTypeDescriptor, loc: mlir_ir.Location | None, *, packed: bool = False
 ) -> _Tensor:
     coord = desc.coord[0]
+    factor = 1 if packed else 2
+    dtype = (
+        f"u{8 * dtype_size_bytes(desc.element_type)}" if packed else _COMPLEX_COMPONENT_TYPES[desc.element_type].dtype
+    )
     component_desc = desc.with_updates(
-        shape=(2 * desc.shape[0],),
-        origin_shape=(2 * desc.origin_shape[0],),
-        coord=(None if coord is None else 2 * coord,),
-        element_type=_COMPLEX_COMPONENT_TYPES[desc.element_type].dtype,
+        shape=(factor * desc.shape[0],),
+        origin_shape=(factor * desc.origin_shape[0],),
+        coord=(None if coord is None else factor * coord,),
+        element_type=dtype,
     )
     result = _tla_ops_gen.complex_component_view(component_desc.to_mlir_type(value.type.context), value, loc=loc)
     _register_tla_tensor_type(result, component_desc)
@@ -10339,13 +10343,13 @@ def full(
 ) -> VectorSSA:
     """Directory: SIMD Vector Compute / Data Fill
     Description:
-        Fill a vector SSA with a scalar, or broadcast lane 0 of a vector register.
+        Fill a vector SSA with a scalar, or broadcast lane 0 of a supported register source.
         With `length=tla.arch.VLx2`, broadcast into a register pair.
 
         Parameters:
         - `length` (`_Sentinel | None`): `tla.arch.VLx2` broadcasts into a register pair. Optional, default `None`.
         - `value` (`bool | int | float | Numeric | VectorSSA`): Fill constant, a
-          runtime scalar SSA, or a vector register whose lane 0 is broadcast. Required.
+          runtime scalar SSA, or a supported vector SSA to broadcast. Required.
         - `dtype` (`type[Numeric]`): Vector element type. Required. Supported:
           Bool, i8/u8, i16/u16, i32/u32, i64/u64, f16, bf16, f32, f8e4m3fn,
           f8e5m2, f8e8m0, hif8, f4e2m1x2, f4e1m2x2, `ComplexFloat16`, and `ComplexFloat32`.
@@ -10354,11 +10358,11 @@ def full(
 
         Constraints:
         - With `length=tla.arch.VLx2` and `dtype` of `Int64` or `UInt64`, the input can be a matching scalar, an in-range integer literal, or a matching register pair. A register source broadcasts element 0. An explicit mask has 64 lanes.
-        - A complex result takes a scalar of the same dtype. A supplied mask has one lane per complex element. For `ComplexFloat16`, the mask has 64 lanes in 1 VL and 128 lanes in 2 VL. For `ComplexFloat32`, the widths are 32 and 64 lanes respectively. [Complex register layout](../kernel_development/core_concepts/reg_tensor.md#complex-register-layout)
+        - A complex result takes a scalar of the same dtype or broadcasts lane 0 of a matching register or register pair. A supplied mask has one lane per complex element. For `ComplexFloat16`, the mask has 64 lanes in 1 VL and 128 lanes in 2 VL. For `ComplexFloat32`, the widths are 32 and 64 lanes respectively. [Complex register layout](../kernel_development/core_concepts/reg_tensor.md#complex-register-layout)
         - Must be called inside a `@tla.kernel`-decorated kernel function.
         - Must be called inside `tla.vec.func(mode="simd")`; `value` must be a
           Python scalar literal, a host `Numeric`, a runtime scalar SSA (e.g. a
-          kernel scalar argument or a tensor element read), or a VectorSSA.
+          kernel scalar argument or a tensor element read), or a supported vector SSA.
         - A runtime scalar must be the element type or its broadcast carrier:
           Bool/hif8/e8m0/fp4x2 broadcast an i8 byte, and unsigned broadcasts the
           same-width signless integer. Complex scalars supply real and imaginary components.
@@ -10375,11 +10379,10 @@ def full(
           values rather than rounding them. Pass an already-rounded value
           (for example 0.125), or a runtime scalar that was converted
           explicitly.
-        - 64-bit broadcasts lower through linked bitcode helpers.
-        - A vector `value` keeps lane 0 only: every result lane takes that lane
-          and the other source lanes are ignored; its element type must match
-          `dtype`.
+        - 64-bit broadcasts lower through linked bitcode helpers. A 64-bit integer fragment source needs a 64-bit reduction, which `tla.reduce` does not support yet.
+        - A vector `value` keeps lane 0 only: every result lane takes that lane and the other source lanes are ignored; its element type must match `dtype`.
         - Without `length`, an `i64` / `u64` vector `value` must be a full register (32 lanes).
+        - An ordinary single-VL vector source must have exactly one valid lane and match `dtype`. A complex register source must have at least one valid lane.
         - `mask`, when given, must match the result element type.
 
         Example:
@@ -10419,12 +10422,24 @@ def full(
     double_vl = _is_double_vl(length, op_name="full")
     if dtype_token in _COMPLEX_COMPONENT_TYPES:
         _runtime._require_kernel_simd_region("full")
-        if not isinstance(value, _ComplexScalar) or value.dtype != dtype_token:
-            _op_error("full", "complex broadcast requires a scalar matching dtype")
         if mask_value is not None:
             _require_mask_matches_element_type("full", mask_value, dtype_token, double_vl=double_vl)
         desc = TlaVectorSSAx2TypeDescriptor(dtype_token) if double_vl else _full_vector_ssa_descriptor(dtype_token)
-        return _emit_complex_full(value, _coerce_type(desc), mask=mask_value, loc=loc)
+        result_type = _coerce_type(desc)
+        if isinstance(value, _ComplexScalar):
+            if value.dtype != dtype_token:
+                _op_error("full", "complex broadcast requires a scalar matching dtype")
+            return _emit_complex_full(value, result_type, mask=mask_value, loc=loc)
+        if _category(value) == ("vector_ssa_x2" if double_vl else "vector_ssa"):
+            source = _as_value(value)
+            if double_vl:
+                valid = source.type == result_type
+            else:
+                source_desc = _vector_ssa_type_for_mlir_value(source)
+                valid = source_desc.element_type == dtype_token and (source_desc.valid_lanes or 0) > 0
+            if valid:
+                return VectorSSA(_tla_ops_gen.full(result_type, source, mask=mask_value, loc=loc))
+        _op_error("full", "complex broadcast requires a scalar or nonempty register matching dtype and VL")
 
     if double_vl:
         _runtime._require_kernel_simd_region("full")
@@ -10687,6 +10702,9 @@ def arange(
     return VectorSSA(result)
 
 
+_COMPLEX_BINARY_OPS = frozenset({"add", "sub", "mul", "div"})
+
+
 def _emit_vector_binary(
     op_name: str,
     emitter: Any,
@@ -10734,13 +10752,11 @@ def _emit_vector_binary(
             f"rhs has element type {rhs_desc.element_type}, expected {lhs_desc.element_type}",
         )
     if lhs_desc.element_type in _COMPLEX_COMPONENT_TYPES:
-        if op_name != "add":
-            _op_error(op_name, "complex VectorSSA supports addition only")
+        if op_name not in _COMPLEX_BINARY_OPS:
+            _op_error(op_name, "complex VectorSSA supports add, sub, mul and div")
         _runtime._require_kernel_simd_region(op_name)
         if lhs_desc.valid_lanes is None or lhs_desc.valid_lanes != rhs_desc.valid_lanes:
-            _op_error(op_name, "complex addition requires equal static valid lane counts")
-        if mask is not None:
-            _op_error(op_name, "complex addition does not support an explicit mask")
+            _op_error(op_name, "complex arithmetic requires equal static valid lane counts")
     if mask_value is not None:
         _require_mask_matches_vector(op_name, mask_value, lhs_value)
     result = emitter(
@@ -11050,7 +11066,7 @@ def _emit_vector_scalar_binary(
         )
     dtype = lhs_desc.element_type
     if dtype in _COMPLEX_COMPONENT_TYPES:
-        _op_error(op_name, "complex vector-scalar arithmetic requires tla.add with a matching complex scalar")
+        _op_error(op_name, "complex vector-scalar arithmetic requires a matching complex scalar")
     element_type = lhs_desc.element_mlir_type(lhs_value.type.context)
     if (
         op_name in {"add", "sub", "mul", "div", "max", "min"}
@@ -11097,7 +11113,7 @@ def _emit_vector_x2_scalar(
     context = value.type.context
     dtype = _dtype_to_str(_tla_type_bridge.vector_ssa_element_type_get(value.type))
     if dtype in _COMPLEX_COMPONENT_TYPES:
-        _op_error(op_name, "complex vector-scalar arithmetic requires tla.add with a matching complex scalar")
+        _op_error(op_name, "complex vector-scalar arithmetic requires a matching complex scalar")
     unsigned = dtype == "u64"
     if scalar.dtype != dtype and not isinstance(_resolve_bound_value(rhs), int):
         _op_error(op_name, "double-VL operation requires a scalar matching the vector element type")
@@ -11126,6 +11142,13 @@ def _emit_vector_binary_or_scalar(
     lhs_category: str | None = None,
     rhs_category: str | None = None,
 ) -> VectorSSA:
+    if isinstance(lhs, _ComplexScalar) or isinstance(rhs, _ComplexScalar):
+        if op_name not in _COMPLEX_BINARY_OPS:
+            _op_error(op_name, "complex VectorSSA supports add, sub, mul and div")
+        if isinstance(rhs, _ComplexScalar):
+            rhs = _broadcast_complex_scalar(op_name, lhs, rhs, loc=loc)
+        else:
+            lhs = _broadcast_complex_scalar(op_name, rhs, lhs, loc=loc)
     lhs_category = _category(lhs) if lhs_category is None else lhs_category
     rhs_category = _category(rhs) if rhs_category is None else rhs_category
     if vector_x2_emitter is not None and "vector_ssa_x2" in (lhs_category, rhs_category):
@@ -11143,8 +11166,8 @@ def _emit_vector_binary_or_scalar(
         if lhs_value.type != rhs_value.type:
             _op_error(op_name, "double-VL operands must have identical types")
         dtype = _dtype_to_str(_tla_type_bridge.vector_ssa_element_type_get(lhs_value.type))
-        if dtype in _COMPLEX_COMPONENT_TYPES and op_name != "add":
-            _op_error(op_name, "complex VectorSSA supports addition only")
+        if dtype in _COMPLEX_COMPONENT_TYPES and op_name not in _COMPLEX_BINARY_OPS:
+            _op_error(op_name, "complex VectorSSA supports add, sub, mul and div")
         mask_value = _vector_x2_mask_value(op_name, mask, lhs_value.type) if mask is not None else None
         return VectorSSA(vector_x2_emitter(lhs_value.type, lhs_value, rhs_value, mask=mask_value, loc=loc))
 
@@ -12313,8 +12336,39 @@ Description:
     ```
     """,
 )
+
+
+def _emit_vector_abs(
+    operand: VectorSSA, *, mask: MaskSSA | None = None, loc: mlir_ir.Location | None = None
+) -> VectorSSA:
+    source = _as_value(operand)
+    dtype = _dtype_to_str(_tla_type_bridge.vector_ssa_element_type_get(source.type))
+    component = _COMPLEX_COMPONENT_TYPES.get(dtype)
+    if component is None:
+        return _emit_vector_unary("abs", _tla_ops_gen.abs, operand, mask=mask, loc=loc)
+
+    _require_frontend_state("abs")
+    _runtime._require_kernel_simd_region("abs")
+    wide = _category(operand) == "vector_ssa_x2"
+    if wide:
+        lanes = _mask_ssa_type_for_element_type(dtype, double_vl=True).physical_lanes
+        mask_value = _vector_x2_mask_value("abs", mask, source.type, position=1) if mask is not None else None
+    else:
+        lanes = _vector_ssa_type_for_mlir_value(source).valid_lanes
+        if lanes is None:
+            _op_error("abs", "complex magnitude requires a static valid lane count")
+        mask_value = None
+        if mask is not None:
+            _require_category("abs", "mask", mask, "mask_ssa", 1)
+            mask_value = _as_value(mask)
+            _require_mask_matches_vector("abs", mask_value, source)
+    result_type = TlaVectorSSATypeDescriptor(lanes, component.dtype).to_mlir_type(source.type.context)
+    return VectorSSA(_tla_ops_gen.abs(result_type, source, mask=mask_value, loc=loc))
+
+
 abs = _make_scalar_aware_unary_op(
     "abs",
+    vector_form=_emit_vector_abs,
     doc="""Directory: SIMD Vector Compute / Basic Arithmetic
 
 Description:
@@ -12328,6 +12382,11 @@ Description:
     - Must be called inside a `@tla.kernel`-decorated kernel function.
     - Must be called inside `tla.vec.func()`.
     - The vector form accepts `f16/f32` and signed integers of width 8, 16, 32, or 64 bits.
+    - A `ComplexFloat16` or `ComplexFloat32` input at 1 VL or 2 VL yields
+      one real magnitude per complex element, in the component precision.
+      An explicit mask has one lane per complex element.
+      The intermediate squares and their sum use the component precision and can overflow even when the magnitude is representable.
+    - A 64-bit vector occupies one 256-byte register and has at most 32 valid lanes.
     - A single-VL `Int64` vector has at most 32 valid lanes. Double-VL `Int64`
       supports an optional 64-lane execution mask.
     - The vector form zeros masked-off lanes.
@@ -13715,14 +13774,21 @@ def _vector_x2_mask_value(
     return value
 
 
-def _broadcast_complex_scalar(vector: Any, scalar: _ComplexScalar, *, loc: mlir_ir.Location | None) -> VectorSSA:
-    _require_categories("add", "vector", vector, ("vector_ssa", "vector_ssa_x2"), 0)
-    _runtime._require_kernel_simd_region("add")
-    vector_type = _as_value(vector).type
-    dtype = _dtype_to_str(_tla_type_bridge.vector_ssa_element_type_get(vector_type))
+def _broadcast_complex_scalar(
+    op_name: str, vector: Any, scalar: _ComplexScalar, *, loc: mlir_ir.Location | None
+) -> VectorSSA:
+    value = _complex_scalar_vector(op_name, vector, scalar)
+    return _emit_complex_full(scalar, value.type, loc=loc)
+
+
+def _complex_scalar_vector(op_name: str, vector: Any, scalar: _ComplexScalar) -> mlir_ir.Value:
+    _require_categories(op_name, "vector", vector, ("vector_ssa", "vector_ssa_x2"), 0)
+    _runtime._require_kernel_simd_region(op_name)
+    value = _as_value(vector)
+    dtype = _dtype_to_str(_tla_type_bridge.vector_ssa_element_type_get(value.type))
     if scalar.dtype != dtype:
-        _op_error("add", f"complex scalar type {scalar.dtype} must match the vector element type {dtype}")
-    return _emit_complex_full(scalar, vector_type, loc=loc)
+        _op_error(op_name, f"complex scalar type {scalar.dtype} must match the vector element type {dtype}")
+    return value
 
 
 @dsl_user_op
@@ -13754,8 +13820,8 @@ def add(
         - Must be called inside `tla.vec.func()`; supports vector–vector and vector–scalar.
         - Both forms accept `f16/bf16/f32` and signed or unsigned 8/16/32/64-bit integers.
         - In SIMD mode two `ComplexFloat16` or two `ComplexFloat32` vectors with the
-          same static valid lane count add real and imaginary components
-          independently. Complex single-VL addition uses implicit valid lanes.
+          same static valid lane count add real and imaginary components independently.
+          A mask for complex arithmetic has one lane per complex element.
           [Complex register layout](../kernel_development/core_concepts/reg_tensor.md#complex-register-layout)
         - A complex vector may also be added to a matching scalar from
           `tla.ComplexFloat16(real, imag)` or `tla.ComplexFloat32(real, imag)` at either VL.
@@ -13777,10 +13843,6 @@ def add(
             # After: valid elements hold the sum; other elements stay inactive.
         ```
     """
-    if isinstance(rhs, _ComplexScalar):
-        rhs = _broadcast_complex_scalar(lhs, rhs, loc=loc)
-    elif isinstance(lhs, _ComplexScalar):
-        lhs = _broadcast_complex_scalar(rhs, lhs, loc=loc)
     return _emit_vector_binary_or_scalar(
         "add",
         _tla_ops_gen.add,
@@ -13815,6 +13877,8 @@ def sub(
         - `mask` (`MaskSSA | None`): Optional execution mask; `None` means all lanes enabled. Optional, default `None`.
 
         Constraints:
+        - SIMD accepts matching `ComplexFloat16` or `ComplexFloat32` operands at 1 VL or 2 VL.
+          A complex scalar can be on either side of the register. Masks count complex elements.
         - In SIMD mode, matching double-VL `Int64` or `UInt64` vectors produce a double-VL result of the same type with 64 lanes. An explicit execution mask must have 64 lanes. Results wrap at 64 bits.
         - Must be called inside a `@tla.kernel`-decorated kernel function.
         - Must be called inside `tla.vec.func()`.
@@ -13923,6 +13987,8 @@ def mul(
         - `mask` (`MaskSSA | None`): Optional execution mask; `None` means all lanes enabled. Optional, default `None`.
 
         Constraints:
+        - SIMD accepts matching `ComplexFloat16` or `ComplexFloat32` operands at 1 VL or 2 VL.
+          A complex scalar can be on either side of the register. Masks count complex elements.
         - In SIMD mode, matching double-VL `Int64` or `UInt64` vectors produce a double-VL result of the same type with 64 lanes. An explicit execution mask must have 64 lanes. Results wrap at 64 bits.
         - Must be called inside a `@tla.kernel`-decorated kernel function.
         - Must be called inside `tla.vec.func()`.
@@ -13942,6 +14008,27 @@ def mul(
             # After: z holds the products.
         ```
     """
+    if isinstance(lhs, _ComplexScalar) or isinstance(rhs, _ComplexScalar):
+        vector, scalar = (lhs, rhs) if isinstance(rhs, _ComplexScalar) else (rhs, lhs)
+        value = _complex_scalar_vector("mul", vector, scalar)
+        wide = _category(vector) == "vector_ssa_x2"
+        if not wide and _vector_ssa_type_for_mlir_value(value).valid_lanes is None:
+            _op_error("mul", "complex arithmetic requires static valid lanes")
+        mask_value = None
+        if mask is not None:
+            if wide:
+                mask_value = _vector_x2_mask_value("mul", mask, value.type)
+            else:
+                _require_category("mul", "mask", mask, "mask_ssa", 2)
+                mask_value = _as_value(mask)
+                _require_mask_matches_vector("mul", mask_value, value)
+        real, imag = scalar.value
+        return VectorSSA(
+            _tla_ops_gen.complex_muls(
+                value.type, value, real.ir_value(loc=loc), imag.ir_value(loc=loc), mask=mask_value, loc=loc
+            )
+        )
+
     return _emit_vector_binary_or_scalar(
         "mul",
         _tla_ops_gen.mul,
@@ -14587,6 +14674,9 @@ def div(
         - `mask` (`MaskSSA | None`): Optional execution mask; `None` means all lanes enabled. Optional, default `None`.
 
         Constraints:
+        - SIMD accepts matching `ComplexFloat16` or `ComplexFloat32` operands at 1 VL or 2 VL.
+          A complex scalar can be on either side of the register. Masks count complex elements.
+          Complex division uses the default Ascend C algorithm.
         - In SIMD mode, matching double-VL `Int64` or `UInt64` vectors produce a double-VL result of the same type with 64 lanes. An explicit execution mask must have 64 lanes. Signed quotients truncate toward zero. Unsigned quotients round down.
         - Must be called inside a `@tla.kernel`-decorated kernel function.
         - Must be called inside `tla.vec.func()`.

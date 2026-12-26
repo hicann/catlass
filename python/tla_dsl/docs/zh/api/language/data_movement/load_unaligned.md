@@ -22,6 +22,8 @@ tla.Tensor.load(params: LoadParams | None = None, *, mask: MaskSSA | None = None
 
 源 UB 地址达不到对齐载入的对齐要求时用这一节。单寄存器默认 `DIST_NORM`。`DIST_DINTLV_B8` / `B16` / `B32` 是双路搬入，必须同时把 `post_mode` 设为 `POST_MODE_UPDATE`。`Int64` / `UInt64` 在 `POST_MODE_NORMAL` 下的 `DIST_NORM` 载入，未指定 `length` 时要求 tile 为 32 个元素，指定 `length=tla.arch.VLx2` 时要求 64 个元素。
 
+复数 `DIST_NORM` 的 1 VL 和 2 VL 均支持 NORMAL 和 UPDATE。2 VL 窗口包含 128 个 `ComplexFloat16` 或 64 个 `ComplexFloat32` 元素。UPDATE 步长以复数元素计数，上限为对应寄存器容量。有效数据位于步长覆盖的前缀。[复数寄存器布局](../../../kernel_development/core_concepts/reg_tensor.md#复数寄存器布局)
+
 ## 参数
 
 - `params`（位置参数，必填）：`tla.params.UnalignLoadParams`。字段见下表「tla.params.UnalignLoadParams」。
@@ -38,6 +40,7 @@ tla.Tensor.load(params: LoadParams | None = None, *, mask: MaskSSA | None = None
 | `post_update_stride` | `Any` | `None` | 仅当 `post_mode` 为 `POST_MODE_UPDATE` 时有效。省略或 `None` 按 `origin_shape` 推进。显式 `0` 停在当前地址，有效 lane 为 0。有效步长按元素计：单路 `[0, VL]`，双路 `[0, 2 * VL]`。`VL` 是一个 256 字节寄存器能放下的元素个数。 |
 | `length` | `_Sentinel \| None` | `None` | `None` 为单 VL。`tla.arch.VLx2` 只配合 `DIST_NORM`，从连续 64 元素的 `Int64` 或 `UInt64` 窗口载入一对寄存器。 |
 | `addr_mode` | `tla.params.AddrMode` | `AddrMode.NORMAL` | `AddrMode.AREG` 支持 `POST_MODE_NORMAL` 和 `POST_MODE_UPDATE`。详见[寻址规则](index.md#addr-mode)。 |
+| `length` | `_Sentinel \| None` | `None` | `None` 为单 VL。`tla.arch.VLx2` 只配合 `DIST_NORM`，从连续 64 元素的 `Int64` 或 `UInt64` 窗口或满宽复数窗口载入一对寄存器。 |
 
 ## 约束
 

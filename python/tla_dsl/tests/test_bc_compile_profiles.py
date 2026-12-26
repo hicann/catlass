@@ -46,6 +46,8 @@ def helper_sources():
             "simt_rem",
             "simt_rsqrt",
             "basic_arithmetic",
+            "load",
+            "store",
             "vec_b64_2xvl",
         ),
         # Shared core-agnostic stubs, compiled once per core type and linked
@@ -105,18 +107,14 @@ def test_build_variants_preserves_print_order_and_compiles_components_once(
     shared = "atomic\ndata_sync_barrier\nnop\nprogram_counter\nscalar_bit_op\nstore_bypass_dcache\n"
     vector = sorted(helper_sources["Vector"])
     print_only = {"print_tensor", "printf", "vf_print"}
-    assert (cache / "meta_op.aic.c310.bc").read_text() == (
-        "dma\nmmad\nsystem_counter\n" + shared
-    )
+    assert (cache / "meta_op.aic.c310.bc").read_text() == ("dma\nmmad\nsystem_counter\n" + shared)
     assert (cache / "meta_op.aiv.c310.bc").read_text() == (
         shared + "".join(f"{name}\n" for name in vector if name not in print_only)
     )
     assert (cache / "meta_op.aic.print.c310.bc").read_text() == (
         "debug_tunnel\ndma\nmmad\nprint_tensor\nprintf\nsystem_counter\n" + shared
     )
-    assert (cache / "meta_op.aiv.print.c310.bc").read_text() == (
-        shared + "".join(f"{name}\n" for name in vector)
-    )
+    assert (cache / "meta_op.aiv.print.c310.bc").read_text() == (shared + "".join(f"{name}\n" for name in vector))
     compiled_once = len(set(compiled))
     assert len(compiled) == compiled_once
     # The shared scalar stubs are compiled once per core type, not per variant;
@@ -130,9 +128,7 @@ def test_build_variants_preserves_print_order_and_compiles_components_once(
         "aiv",
     }
     manifest = json.loads((cache / "manifest.json").read_text())
-    assert {item["name"] for item in manifest["bc_files"]} == {
-        path.name for path in cache.glob("*.bc")
-    }
+    assert {item["name"] for item in manifest["bc_files"]} == {path.name for path in cache.glob("*.bc")}
 
     # Both aggregates reuse their existing outputs during an ordinary rebuild.
     bc_compile.init()
@@ -161,6 +157,8 @@ def test_build_variants_preserves_print_order_and_compiles_components_once(
         "Vector/simt_log1p.cpp",
         "Vector/simt_rsqrt.cpp",
         "Vector/basic_arithmetic.cpp",
+        "Vector/load.cpp",
+        "Vector/store.cpp",
         "Vector/log_bases.cpp",
         "Vector/simt_log_bases.cpp",
         "Vector/pack_reg.cpp",
@@ -235,35 +233,25 @@ def test_simt_rem_compile_revision_invalidates_helper_cache(helper_build, monkey
 
 
 @pytest.mark.parametrize("variant", ["normal", "print"])
-@pytest.mark.parametrize(
-    "mode,cores", [("aic", ["aic"]), ("aiv", ["aiv"]), ("mix", ["aic", "aiv"])]
-)
-def test_variant_lookup_selects_expected_cores_in_order(
-    helper_build, variant, mode, cores
-):
+@pytest.mark.parametrize("mode,cores", [("aic", ["aic"]), ("aiv", ["aiv"]), ("mix", ["aic", "aiv"])])
+def test_variant_lookup_selects_expected_cores_in_order(helper_build, variant, mode, cores):
     cache = bc_compile.init()
     suffix = ".print" if variant == "print" else ""
 
     actual = bc_compile.get_bc_paths(mode, variant=variant, bc_dir=cache)
 
-    assert actual.split(",") == [
-        str(cache / f"meta_op.{core}{suffix}.c310.bc") for core in cores
-    ]
+    assert actual.split(",") == [str(cache / f"meta_op.{core}{suffix}.c310.bc") for core in cores]
 
 
 def test_default_variant_is_print_and_unknown_variant_is_rejected(helper_build):
     cache = bc_compile.init()
 
-    assert Path(bc_compile.get_bc_paths("aic", bc_dir=cache)).name == (
-        "meta_op.aic.print.c310.bc"
-    )
+    assert Path(bc_compile.get_bc_paths("aic", bc_dir=cache)).name == ("meta_op.aic.print.c310.bc")
     with pytest.raises(ValueError, match="Unknown BC aggregate variant"):
         bc_compile.get_bc_paths("aic", variant="unknown", bc_dir=cache)
 
 
-@pytest.mark.parametrize(
-    "filename", ["meta_op.aic.c310.bc", "meta_op.aiv.print.c310.bc"]
-)
+@pytest.mark.parametrize("filename", ["meta_op.aic.c310.bc", "meta_op.aiv.print.c310.bc"])
 def test_check_bc_requires_both_variants(helper_build, filename):
     cache = bc_compile.init()
     bc_compile.check_bc(bc_dir=cache)
@@ -273,9 +261,7 @@ def test_check_bc_requires_both_variants(helper_build, filename):
         bc_compile.check_bc(bc_dir=cache)
 
 
-def test_force_rebuild_replaces_legacy_aggregate_without_removing_kernel_cache(
-    helper_build, monkeypatch
-):
+def test_force_rebuild_replaces_legacy_aggregate_without_removing_kernel_cache(helper_build, monkeypatch):
     cfg, compiled = helper_build
     cache = bc_compile.init()
     legacy_aggregate = cache / "meta_op.aic.c310.bc"
@@ -295,9 +281,7 @@ def test_force_rebuild_replaces_legacy_aggregate_without_removing_kernel_cache(
         legacy_aggregate.read_text()
         == "dma\nmmad\nsystem_counter\natomic\ndata_sync_barrier\nnop\nprogram_counter\nscalar_bit_op\nstore_bypass_dcache\n"
     )
-    assert (
-        (cache / "meta_op.aic.print.c310.bc").read_text().startswith("debug_tunnel\n")
-    )
+    assert (cache / "meta_op.aic.print.c310.bc").read_text().startswith("debug_tunnel\n")
     assert not (cache / "stale_component.aic.c310.bc").exists()
     assert kernel_binary.read_bytes() == b"existing compiled kernel"
     assert set(compiled) == compiled_once

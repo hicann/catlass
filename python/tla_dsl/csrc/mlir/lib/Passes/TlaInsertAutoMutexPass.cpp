@@ -199,6 +199,11 @@ private:
             return StorageExpr::unknown();
         if (auto assumed = assumptions.find(value); assumed != assumptions.end())
             return assumed->second;
+        // A component view preserves the allocation. Resolve the underlying
+        // tensor before marking the view as visited so an UPDATE backedge can
+        // reach the assumption for the same loop-carried tensor.
+        if (auto view = value.getDefiningOp<::tla::ComplexComponentViewOp>())
+            return resolveImpl(view.getSource(), assumptions, visiting);
         if (!visiting.insert(value).second)
             return StorageExpr::unknown();
 
@@ -251,8 +256,6 @@ private:
             return resolveImpl(desc.getBase(), assumptions, visiting);
         if (auto tile = value.getDefiningOp<::tla::TileViewOp>())
             return resolveImpl(tile.getSource(), assumptions, visiting);
-        if (auto view = value.getDefiningOp<::tla::ComplexComponentViewOp>())
-            return resolveImpl(view.getSource(), assumptions, visiting);
         if (auto make = value.getDefiningOp<::tla::MakeTensorOp>())
             return resolveImpl(make.getPtr(), assumptions, visiting);
         if (auto makeLike = value.getDefiningOp<::tla::MakeTensorLikeOp>())

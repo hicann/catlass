@@ -22,6 +22,8 @@ Shared description and constraints are in [tla.Tensor.store](index.md#tla-tensor
 
 Use this section when the destination UB address does not meet the alignment required by an aligned store. The default is a single-register `DIST_NORM`. `DIST_INTLV_B8` / `B16` / `B32` is a two-path write-out, and it requires `post_mode=POST_MODE_UPDATE`.
 
+Complex `DIST_NORM` supports 1 VL and 2 VL in NORMAL and UPDATE. A 2 VL window contains 128 `ComplexFloat16` or 64 `ComplexFloat32` elements. In UPDATE mode the stride gives the written element count and the address advance. [Complex register layout](../../../kernel_development/core_concepts/reg_tensor.md#complex-register-layout)
+
 ## Parameters
 
 - `value` (`VectorSSA` or a pair, required): One vector for a single register. `(even, odd)` for two paths.
@@ -45,7 +47,7 @@ Table: `tla.params.UnalignStoreParams`
 - `POST_MODE_NORMAL`: write by the destination's valid length, at most one vector of elements. This store does not accept the keyword `mask`.
 - `POST_MODE_UPDATE`: the valid stride decides both how many elements are written and how far the address advances. The window must already be an origin window (`coord=0`), and the layout must be contiguous. Inside `tla.vec.func`, use `tla.range` to assign the returned next window back. A loop that meets the optimization conditions hoists Pre and Post out of the loop.
 - `POST_MODE_UPDATE_NBYTES` accepts only `tla.params.UnalignStoreParams`. Other params classes that pass this value are rejected. Omit `post_update_stride`, or pass the compile-time `0`, and omit `mask`. The target is a one-dimensional contiguous UB with `coord=0`, and its element type matches the source vector. Supported types are `Float16`, `Float32`, `Int8`, `UInt8`, `Int16`, `UInt16`, `Int32`, and `UInt32`.
-- An unaligned store of `VectorSSA[dtype, 2]` accepts only `DIST_NORM`. The destination is `Int64` or `UInt64`, and the source and destination element types match. `POST_MODE_NORMAL` writes a prefix of the destination's valid length, in `[1, 64]` elements. `POST_MODE_UPDATE` uses a stride in `[0, 64]` elements and returns the next window. An explicit `0` writes zero elements and leaves the address unchanged. This store does not accept `mask`.
+- An unaligned store of an integer `VectorSSA[dtype, 2]` accepts only `DIST_NORM`. The destination is `Int64` or `UInt64`, and the source and destination element types match. `POST_MODE_NORMAL` writes a prefix of the destination's valid length, in `[1, 64]` elements. `POST_MODE_UPDATE` uses a stride in `[0, 64]` elements and returns the next window. An explicit `0` writes zero elements and leaves the address unchanged. This store does not accept `mask`.
 - Before each append, call `squeeze(..., record_nbytes=True)` in the same SIMD region. Call `store` again before the count is overwritten. `store` takes the recorded byte count from the start of the source vector, writes it at the base of the passed window plus the current offset, then advances the offset and returns the passed window. Appends in the same region share the write offset and the pending tail. The tail writeback uses the destination base of the last such `store`. From the first append until SIMD is exited and synchronization completes, other reads and writes must stay out of the compressed output range. The byte count recorded by `squeeze` must be kept until the corresponding `store`.
 
 ### Append by the recorded byte count

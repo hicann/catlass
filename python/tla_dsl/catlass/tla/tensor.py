@@ -133,6 +133,12 @@ _SINGLE_STORE_DISTS = (
     *_PACK_STORE_BYTES,
 )
 
+_COMPLEX32_LOAD_DISTS = (
+    LoadDist.DIST_BRC_B32,
+    LoadDist.DIST_E2B_B32,
+    LoadDist.DIST_UNPACK_B32,
+)
+
 
 def _require_load_distribution(dist: str, elem: str, widths: tuple[int, ...]) -> None:
     from ..execution_lowering import TlaLoweringError
@@ -908,36 +914,75 @@ class _Tensor(TensorABC):
             )
         if (
             source_desc.element_type in _COMPLEX_COMPONENT_TYPES
-            and isinstance(params, NormalLoadParams)
+            and isinstance(params, (NormalLoadParams, UnalignLoadParams))
             and _is_double_vl(params.length, op_name="load")
         ):
             _runtime._require_kernel_simd_region("load")
-            if (
-                mask is not None
-                or params.load_dist != LoadDist.DIST_NORM
-                or params.post_mode != PostMode.POST_MODE_NORMAL
-            ):
-                _op_error("load", "VectorSSA[dtype, 2] requires a normal aligned load with DIST_NORM and no mask")
-            _require_zero_post_update_stride(params)
+            if mask is not None or params.load_dist != LoadDist.DIST_NORM:
+                _op_error("load", "complex double-VL load requires DIST_NORM without a mask")
+            unaligned = isinstance(params, UnalignLoadParams)
+            update = _validate_post_update_params(params)
+            stride = None
+            if update:
+                _require_update_origin_window(self, loc=loc)
+                if unaligned:
+                    stride = _unalign_update_stride_value(
+                        params, self, element_type=source_desc.element_type, dual=True
+                    )
+                else:
+                    stride = _aligned_update_stride_value(params, self, dual_element_type=source_desc.element_type)
+            else:
+                _require_zero_post_update_stride(params)
             result_type = _vector_x2_tile_type("load", source_desc)
-            source = _as_value(_complex_component_view(source, source_desc, loc))
-            return VectorSSA(_tla_ops_gen.load_x2(result_type, source, addr_mode=addr_mode, loc=loc))
-        if source_desc.element_type in _COMPLEX_COMPONENT_TYPES:
-            if mask is not None or (
-                params is not None
-                and (
-                    not isinstance(params, (NormalLoadParams, UnalignLoadParams))
-                    or params.load_dist != LoadDist.DIST_NORM
-                    or params.post_mode != PostMode.POST_MODE_NORMAL
+            tile = _as_value(_complex_component_view(source, source_desc, loc))
+            if stride is not None:
+                ptr_type = _tla_type_bridge.tensor_ptr_type_get(source.type)
+                result, next_ptr = _tla_ops_gen.load_update(
+                    result_type, None, ptr_type, tile, stride, unaligned=True if unaligned else None, loc=loc
                 )
+                return VectorSSA(result), _make_update_tile_from_ptr(next_ptr, self, loc=loc)
+            return VectorSSA(
+                _tla_ops_gen.load_x2(
+                    result_type,
+                    tile,
+                    unaligned=True if unaligned else None,
+                    addr_mode=addr_mode,
+                    loc=loc,
+                )
+            )
+        if source_desc.element_type in _COMPLEX_COMPONENT_TYPES:
+            from ..core_api import recast_ptr
+            from ..types import TlaVectorSSATypeDescriptor
+
+            if mask is not None or (
+                params is not None and not isinstance(params, (NormalLoadParams, UnalignLoadParams))
             ):
-                _op_error("load", "complex register load requires single-VL DIST_NORM in NORMAL mode without a mask")
+                _op_error("load", "complex register load requires NormalLoadParams or UnalignLoadParams without a mask")
             if params is not None and _is_double_vl(params.length, op_name="load"):
-                _op_error("load", "complex double-VL load requires aligned DIST_NORM in NORMAL mode")
+                _op_error("load", "complex double-VL load requires NormalLoadParams or UnalignLoadParams")
+            dtype = source_desc.element_type
+            dist = params.load_dist if params is not None else LoadDist.DIST_NORM
+            distributed = dist != LoadDist.DIST_NORM
+            if distributed and not (
+                isinstance(params, NormalLoadParams)
+                and (dist == LoadDist.DIST_BLK or (dtype == "complex<f16>" and dist in _COMPLEX32_LOAD_DISTS))
+            ):
+                _op_error("load", f"unsupported complex load distribution {dist!r} for {dtype}")
+            update = _validate_post_update_params(params)
+            if dist == LoadDist.DIST_BLK and dtype != "complex<f16>" and update:
+                _op_error("load", "ComplexFloat32 DIST_BLK supports NORMAL mode")
+            packed = update or (distributed and dtype == "complex<f16>")
             register_type = _complex_register_type("load", source_desc)
-            components = _complex_component_view(source, source_desc, loc).load(params, loc=loc)
+            if distributed:
+                register_type = TlaVectorSSATypeDescriptor(256 // dtype_size_bytes(dtype), dtype)
+            loaded = _complex_component_view(source, source_desc, loc, packed=packed).load(params, loc=loc)
+            components, next_tile = loaded if update else (loaded, None)
             result = register_type.to_mlir_type(source.type.context)
-            return VectorSSA(_tla_ops_gen.bitcast(result, _as_value(components), loc=loc))
+            vector = VectorSSA(_tla_ops_gen.bitcast(result, _as_value(components), loc=loc))
+            if next_tile is not None:
+                ptr = recast_ptr(next_tile.ptr, dtype=Numeric.from_dtype_token(dtype), loc=loc)
+                return vector, _make_update_tile_from_ptr(ptr, self, loc=loc)
+            return vector
 
         if mask is not None:
             if not isinstance(params, BlockLoadParams):
@@ -1280,27 +1325,90 @@ class _Tensor(TensorABC):
                 "store",
                 f"invalid argument 'dest' (position 0): expected addrspace ub, got {dest_desc.addrspace}",
             )
+        if (
+            dest_desc.element_type in _COMPLEX_COMPONENT_TYPES
+            and isinstance(params, UnalignStoreParams)
+            and params.post_mode == PostMode.POST_MODE_UPDATE_NBYTES
+        ):
+            _op_error("store", "complex unaligned stores require NORMAL or element-count UPDATE mode")
         if dest_desc.element_type in _COMPLEX_COMPONENT_TYPES and _category(value) != "vector_ssa_x2":
-            if mask is not None or (
-                params is not None
-                and (
-                    not isinstance(params, (NormalStoreParams, UnalignStoreParams))
-                    or params.store_dist != StoreDist.DIST_NORM
-                    or params.post_mode != PostMode.POST_MODE_NORMAL
-                )
+            from ..core_api import recast_ptr
+
+            if params is not None and (
+                not isinstance(params, (NormalStoreParams, UnalignStoreParams))
+                or params.store_dist != StoreDist.DIST_NORM
             ):
-                _op_error("store", "complex register store requires DIST_NORM in NORMAL mode without a mask")
+                _op_error(
+                    "store", "complex register store requires NormalStoreParams or UnalignStoreParams with DIST_NORM"
+                )
             register_type = _complex_register_type("store", dest_desc)
             _require_category("store", "value", value, "vector_ssa", 1)
             source = _as_value(value)
-            if _vector_ssa_type_for_mlir_value(source) != register_type:
+            source_type = _vector_ssa_type_for_mlir_value(source)
+            if (
+                source_type.element_type != register_type.element_type
+                or source_type.valid_lanes != register_type.valid_lanes
+            ):
                 _op_error("store", "complex store requires a matching dtype and logical extent")
             extent = register_type.valid_lanes
             assert extent is not None
-            component = _COMPLEX_COMPONENT_TYPES[dest_desc.element_type]
-            component_type = TlaVectorSSATypeDescriptor(2 * extent, component.dtype).to_mlir_type(source.type.context)
-            components = VectorSSA(_tla_ops_gen.bitcast(component_type, source, loc=loc))
-            _complex_component_view(dest, dest_desc, loc).store(components, params, loc=loc)
+            update = _validate_post_update_params(params)
+            packed = update or mask is not None
+            carrier = _complex_component_view(dest, dest_desc, loc, packed=packed)
+            carrier_type = TlaVectorSSATypeDescriptor(extent if packed else 2 * extent, carrier.dtype)
+            components = VectorSSA(
+                _tla_ops_gen.bitcast(carrier_type.to_mlir_type(source.type.context), source, loc=loc)
+            )
+            next_tile = carrier.store(components, params, mask=mask, loc=loc)
+            if next_tile is not None:
+                ptr = recast_ptr(next_tile.ptr, dtype=Numeric.from_dtype_token(dest_desc.element_type), loc=loc)
+                return _make_update_tile_from_ptr(ptr, self, loc=loc)
+            return None
+
+        if _category(value) == "vector_ssa_x2" and dest_desc.element_type in _COMPLEX_COMPONENT_TYPES:
+            _runtime._require_kernel_simd_region("store")
+            if params is None:
+                params = NormalStoreParams()
+            if (
+                not isinstance(params, (NormalStoreParams, UnalignStoreParams))
+                or params.store_dist != StoreDist.DIST_NORM
+            ):
+                _op_error(
+                    "store", "complex double-VL store requires NormalStoreParams or UnalignStoreParams with DIST_NORM"
+                )
+            unaligned = isinstance(params, UnalignStoreParams)
+            update = _validate_post_update_params(params)
+            stride = None
+            dtype = dest_desc.element_type
+            if update:
+                _require_update_origin_window(self, loc=loc)
+                if unaligned:
+                    stride = _unalign_update_stride_value(params, self, element_type=dtype, dual=True)
+                else:
+                    stride = _aligned_update_stride_value(params, self, dual_element_type=dtype)
+            else:
+                _require_zero_post_update_stride(params)
+            source = _as_value(value)
+            if source.type != _vector_x2_tile_type("store", dest_desc):
+                _op_error("store", "VectorSSA[dtype, 2] and destination element types must match")
+            if mask is None:
+                mask = create_mask(pattern="ALL", dtype=Numeric.from_dtype_token(dtype), length=arch.VLx2, loc=loc)
+            mask_value = _vector_x2_mask_value("store", mask, source.type)
+            tile = _as_value(_complex_component_view(dest, dest_desc, loc))
+            if stride is not None:
+                ptr_type = _tla_type_bridge.tensor_ptr_type_get(dest.type)
+                next_ptr = _tla_ops_gen.store_update(
+                    ptr_type, tile, source, stride, mask=mask_value, unaligned=True if unaligned else None, loc=loc
+                )
+                return _make_update_tile_from_ptr(next_ptr, self, loc=loc)
+            _tla_ops_gen.store_x2(
+                tile,
+                source,
+                mask_value,
+                unaligned=True if unaligned else None,
+                addr_mode=addr_mode,
+                loc=loc,
+            )
             return None
 
         if _category(value) == "vector_ssa_x2" and isinstance(params, UnalignStoreParams):
@@ -1351,11 +1459,7 @@ class _Tensor(TensorABC):
             expected = _vector_x2_tile_type("store", dest_desc)
             if source.type != expected:
                 _op_error("store", "VectorSSA[dtype, 2] and destination element types must match")
-            if dtype in _COMPLEX_COMPONENT_TYPES:
-                dest = _as_value(_complex_component_view(dest, dest_desc, loc))
-                if mask is None:
-                    mask = create_mask(pattern="ALL", dtype=Numeric.from_dtype_token(dtype), length=arch.VLx2, loc=loc)
-            elif mask is None:
+            if mask is None:
                 _op_error("store", "VectorSSA[dtype, 2] requires an explicit 64-lane MaskSSA")
             mask_value = _vector_x2_mask_value("store", mask, source.type)
             if update:

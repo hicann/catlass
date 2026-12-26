@@ -594,6 +594,7 @@ tla.abs(operand: VectorSSA | Numeric, *, mask: MaskSSA | None = None) -> VectorS
 
 约束说明：
 
+- `ComplexFloat16` 或 `ComplexFloat32` 的 1 VL 和 2 VL 向量逐元素取模，返回对应分量精度的实数向量。掩码的一个 lane 对应一个复数元素。中间的平方及平方和使用分量精度，即使模长在可表示范围内，中间结果仍可能溢出。
 - 支持双 VL `Int64`，显式传入的执行掩码须包含 64 个 lane。
 - 须在 `@tla.kernel` 装饰的 kernel 函数体内调用。
 - vector 形态须在 `tla.vec.func()` 内调用。
@@ -1206,7 +1207,7 @@ tla.add(lhs: VectorSSA | Numeric | bool | int | float, rhs: VectorSSA | Numeric 
 - 须在 `@tla.kernel` 装饰的 kernel 函数体内调用。
 - 须在 `tla.vec.func()` 内调用；支持 vector–vector 与 vector–scalar。
 - vector–vector 和 vector–scalar 形态均支持 `f16/bf16/f32` 和 8、16、32、64 位有符号或无符号整数。
-- SIMD 模式下，两个同为 `ComplexFloat16` 或同为 `ComplexFloat32` 的向量须有相同的静态有效 lane 数，实部和虚部分别相加。单 VL 复数加法隐式使用有效 lane。[复数寄存器布局](../../../kernel_development/core_concepts/reg_tensor.md#复数寄存器布局)
+- SIMD 模式下，两个同为 `ComplexFloat16` 或同为 `ComplexFloat32` 的向量须有相同的静态有效 lane 数，实部和虚部分别相加。掩码的一个 lane 对应一个复数元素。[复数寄存器布局](../../../kernel_development/core_concepts/reg_tensor.md#复数寄存器布局)
 - 单 VL 和双 VL 复数向量也可以与同类型的标量相加。用 `tla.ComplexFloat16(real, imag)` 或 `tla.ComplexFloat32(real, imag)` 构造标量。每个分量可以是实数字面量或对应分量精度的带类型标量。向量的每个有效复数元素都加上该标量。
 - 单 VL 的 64 位向量最多包含 32 个有效 lane。
 - 向量–标量形式要求带类型的标量与向量元素类型一致。Python 字面量按向量元素类型生成。
@@ -1249,6 +1250,7 @@ tla.sub(lhs: VectorSSA | Numeric | bool | int | float, rhs: VectorSSA | Numeric 
 
 约束说明：
 
+- SIMD 支持同为 `ComplexFloat16` 或同为 `ComplexFloat32` 的 1 VL 和 2 VL 操作数。复数标量可放在寄存器的任一侧。掩码的一个 lane 对应一个复数元素。
 - 在 SIMD 模式下，两个同类型的双 VL `Int64` 或 `UInt64` 向量生成同类型、包含 64 个元素的双 VL 结果。显式执行掩码须包含 64 个 lane。计算结果按 64 位回绕。
 - 须在 `@tla.kernel` 装饰的 kernel 函数体内调用。
 - 须在 `tla.vec.func()` 内调用。
@@ -1330,6 +1332,7 @@ tla.mul(lhs: VectorSSA | Numeric | bool | int | float, rhs: VectorSSA | Numeric 
 
 约束说明：
 
+- SIMD 支持同为 `ComplexFloat16` 或同为 `ComplexFloat32` 的 1 VL 和 2 VL 操作数。复数标量可放在寄存器的任一侧。掩码的一个 lane 对应一个复数元素。
 - 在 SIMD 模式下，两个同类型的双 VL `Int64` 或 `UInt64` 向量生成同类型、包含 64 个元素的双 VL 结果。显式执行掩码须包含 64 个 lane。计算结果按 64 位回绕。
 - 须在 `@tla.kernel` 装饰的 kernel 函数体内调用。
 - 须在 `tla.vec.func()` 内调用。
@@ -1697,6 +1700,7 @@ tla.div(lhs: VectorSSA | Numeric | bool | int | float, rhs: VectorSSA | Numeric 
 
 约束说明：
 
+- SIMD 支持同为 `ComplexFloat16` 或同为 `ComplexFloat32` 的 1 VL 和 2 VL 操作数。复数标量可放在寄存器的任一侧。掩码的一个 lane 对应一个复数元素。复数除法使用 Ascend C 的默认算法。
 - 在 SIMD 模式下，两个同类型的双 VL `Int64` 或 `UInt64` 向量生成同类型、包含 64 个元素的双 VL 结果。显式执行掩码须包含 64 个 lane。有符号整数商向零截断，无符号整数商向下取整。
 - 须在 `@tla.kernel` 装饰的 kernel 函数体内调用。
 - 须在 `tla.vec.func()` 内调用。

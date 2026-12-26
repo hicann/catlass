@@ -22,6 +22,8 @@ tla.Tensor.store(value: VectorSSA | MaskSSA | tuple[VectorSSA, VectorSSA], param
 
 目的 UB 地址达不到对齐写回的对齐要求时用这一节。默认单寄存器 `DIST_NORM`。`DIST_INTLV_B8` / `B16` / `B32` 是双路写出，必须 `post_mode=POST_MODE_UPDATE`。
 
+复数 `DIST_NORM` 的 1 VL 和 2 VL 均支持 NORMAL 和 UPDATE。2 VL 窗口包含 128 个 `ComplexFloat16` 或 64 个 `ComplexFloat32` 元素。UPDATE 的步长决定写回元素数和地址增量。[复数寄存器布局](../../../kernel_development/core_concepts/reg_tensor.md#复数寄存器布局)
+
 ## 参数
 
 - `value`（`VectorSSA` 或二元组，必填）：单寄存器时一个向量；双路时 `(even, odd)`。
@@ -45,7 +47,7 @@ tla.Tensor.store(value: VectorSSA | MaskSSA | tuple[VectorSSA, VectorSSA], param
 - `POST_MODE_NORMAL`：按目的有效长度写，最多一个向量的元素。本写回不接受关键字 `mask`。
 - `POST_MODE_UPDATE`：有效步长同时决定写多少元素、地址推进多少。窗口须已是原点窗（`coord=0`），布局连续。在 `tla.vec.func` 内用 `tla.range` 把返回的下一窗口赋回去。满足优化条件的循环会把 Pre/Post 提到循环外。
 - `POST_MODE_UPDATE_NBYTES` 只接受 `tla.params.UnalignStoreParams`。其它 params 类传入这个值会被拒绝。省略 `post_update_stride`，或传入编译期 `0`，并省略 `mask`。目标是 `coord=0` 的一维连续 UB，元素类型与源向量一致。支持 `Float16`、`Float32`、`Int8`、`UInt8`、`Int16`、`UInt16`、`Int32`、`UInt32`。
-- `VectorSSA[dtype, 2]` 的非对齐写回只接受 `DIST_NORM`，目的是 `Int64` 或 `UInt64`，源和目标元素类型一致。`POST_MODE_NORMAL` 按目的有效长度写前缀，长度为 `[1, 64]` 个元素。`POST_MODE_UPDATE` 的步长为 `[0, 64]` 个元素，并返回下一窗口。显式 `0` 写出 0 个元素，地址保持不变。本写回不接受 `mask`。
+- 整数 `VectorSSA[dtype, 2]` 的非对齐写回只接受 `DIST_NORM`，目的是 `Int64` 或 `UInt64`，源和目标元素类型一致。`POST_MODE_NORMAL` 按目的有效长度写前缀，长度为 `[1, 64]` 个元素。`POST_MODE_UPDATE` 的步长为 `[0, 64]` 个元素，并返回下一窗口。显式 `0` 写出 0 个元素，地址保持不变。本写回不接受 `mask`。
 - 每次追加前，在同一 SIMD 区域调用 `squeeze(..., record_nbytes=True)`。计数被覆盖前再 `store`。`store` 从源向量开头取记录的字节数，写到传入窗口的基址加当前偏移，然后推进偏移，并返回传入的窗口。同一区域内的追加共享写入偏移和待写尾部。尾部写回使用最后一次这种 `store` 的目标基址。从首次追加到退出 SIMD 并完成同步，其他读写须避开压缩输出范围。`squeeze` 记下的字节数须保留到对应的 `store`。
 
 ### 按记录字节数追加

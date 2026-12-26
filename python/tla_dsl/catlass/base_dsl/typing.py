@@ -2190,7 +2190,7 @@ class _ComplexScalar(Numeric, is_abstract=True):
         return type(self)(component_type(real), component_type(imag))
 
     def ir_value(self, *, loc: mlir_ir.Location | None = None) -> mlir_ir.Value:
-        raise TypeError("complex scalars are supported as operands of SIMD vector addition")
+        raise TypeError("complex scalars require a complex SIMD arithmetic or broadcast operation")
 
 
 class ComplexFloat16(

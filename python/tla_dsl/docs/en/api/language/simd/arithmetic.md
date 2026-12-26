@@ -650,6 +650,11 @@ Constraints:
 - Must be called inside a `@tla.kernel`-decorated kernel function.
 - Must be called inside `tla.vec.func()`.
 - The vector form accepts `f16/f32` and signed integers of width 8, 16, 32, or 64 bits.
+- A `ComplexFloat16` or `ComplexFloat32` input at 1 VL or 2 VL yields
+  one real magnitude per complex element, in the component precision.
+  An explicit mask has one lane per complex element.
+  The intermediate squares and their sum use the component precision and can overflow even when the magnitude is representable.
+- A 64-bit vector occupies one 256-byte register and has at most 32 valid lanes.
 - A single-VL `Int64` vector has at most 32 valid lanes. Double-VL `Int64`
   supports an optional 64-lane execution mask.
 - The vector form zeros masked-off lanes.
@@ -1289,8 +1294,8 @@ Constraints:
 - Must be called inside `tla.vec.func()`; supports vector–vector and vector–scalar.
 - Both forms accept `f16/bf16/f32` and signed or unsigned 8/16/32/64-bit integers.
 - In SIMD mode two `ComplexFloat16` or two `ComplexFloat32` vectors with the
-  same static valid lane count add real and imaginary components
-  independently. Complex single-VL addition uses implicit valid lanes.
+  same static valid lane count add real and imaginary components independently.
+  A mask for complex arithmetic has one lane per complex element.
   [Complex register layout](../../../kernel_development/core_concepts/reg_tensor.md#complex-register-layout)
 - A complex vector may also be added to a matching scalar from
   `tla.ComplexFloat16(real, imag)` or `tla.ComplexFloat32(real, imag)` at either VL.
@@ -1338,6 +1343,8 @@ Parameters:
 
 Constraints:
 
+- SIMD accepts matching `ComplexFloat16` or `ComplexFloat32` operands at 1 VL or 2 VL.
+  A complex scalar can be on either side of the register. Masks count complex elements.
 - In SIMD mode, matching double-VL `Int64` or `UInt64` vectors produce a double-VL result of the same type with 64 lanes. An explicit execution mask must have 64 lanes. Results wrap at 64 bits.
 - Must be called inside a `@tla.kernel`-decorated kernel function.
 - Must be called inside `tla.vec.func()`.
@@ -1425,6 +1432,8 @@ Parameters:
 
 Constraints:
 
+- SIMD accepts matching `ComplexFloat16` or `ComplexFloat32` operands at 1 VL or 2 VL.
+  A complex scalar can be on either side of the register. Masks count complex elements.
 - In SIMD mode, matching double-VL `Int64` or `UInt64` vectors produce a double-VL result of the same type with 64 lanes. An explicit execution mask must have 64 lanes. Results wrap at 64 bits.
 - Must be called inside a `@tla.kernel`-decorated kernel function.
 - Must be called inside `tla.vec.func()`.
@@ -1861,6 +1870,9 @@ Parameters:
 
 Constraints:
 
+- SIMD accepts matching `ComplexFloat16` or `ComplexFloat32` operands at 1 VL or 2 VL.
+  A complex scalar can be on either side of the register. Masks count complex elements.
+  Complex division uses the default Ascend C algorithm.
 - In SIMD mode, matching double-VL `Int64` or `UInt64` vectors produce a double-VL result of the same type with 64 lanes. An explicit execution mask must have 64 lanes. Signed quotients truncate toward zero. Unsigned quotients round down.
 - Must be called inside a `@tla.kernel`-decorated kernel function.
 - Must be called inside `tla.vec.func()`.

@@ -26,7 +26,32 @@ struct alignas(256) LoadDintlvB8Result {
     typename AscendC::Reg::RegTensor<T>::RegType odd;
 };
 
+template <typename Complex, typename Component>
+__aiv__ __attribute__((always_inline)) void loadComplexX2Unaligned(
+    VectorReg<Component>* result, __ubuf__ Complex* src, uint32_t count)
+{
+    using namespace AscendC::Reg;
+    RegTensor<Complex, RegTraitNumTwo> pair;
+    UnalignRegForLoad ureg;
+    LoadUnAlignPre(ureg, src);
+    LoadUnAlign(pair, ureg, src, count);
+    result[0] = reinterpret_cast<VectorReg<Component>&>(pair.reg[0]);
+    result[1] = reinterpret_cast<VectorReg<Component>&>(pair.reg[1]);
+}
+
 extern "C" {
+
+__aiv__ __attribute__((always_inline)) void tla_load_complex_x2_unaligned_f16(
+    VectorReg<half>* result, __ubuf__ complex32* src, uint32_t count)
+{
+    loadComplexX2Unaligned<complex32, half>(result, src, count);
+}
+
+__aiv__ __attribute__((always_inline)) void tla_load_complex_x2_unaligned_f32(
+    VectorReg<float>* result, __ubuf__ complex64* src, uint32_t count)
+{
+    loadComplexX2Unaligned<complex64, float>(result, src, count);
+}
 
 #define REGISTER_LOAD_DINTLV_B8(Dtype, dtype)                                                            \
     static_assert(sizeof(LoadDintlvB8Result<Dtype>) == 512, "DINTLV_B8 result must hold two registers"); \

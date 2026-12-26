@@ -11,7 +11,12 @@
 import pytest
 
 import catlass.tla as tla
-from end_to_end.complex_add import complex_add_kernel, complex_full_kernel, complex_scalar_add_kernel
+from end_to_end.complex_add import (
+    complex_add_kernel,
+    complex_arithmetic_kernel,
+    complex_full_kernel,
+    complex_scalar_add_kernel,
+)
 
 
 def _tile(dtype, extent, addrspace=tla.AddressSpace.gm):
@@ -66,7 +71,7 @@ def _add_registers(lhs: tla.Tensor, rhs: tla.Tensor, masked: tla.Constexpr, leng
     [
         (tla.ComplexFloat16, 7, False, "rhs has element type"),
         (tla.ComplexFloat32, 8, False, "equal static valid lane counts"),
-        (tla.ComplexFloat32, 7, True, "does not support an explicit mask"),
+        (tla.ComplexFloat32, 7, True, "mask has 64 predicate lanes, expected 32"),
     ],
 )
 def test_complex_register_add_rejects_invalid_operands(rhs_dtype, rhs_extent, masked, error):
@@ -156,3 +161,60 @@ def test_complex_x2_load_rejects_short_ub_window(dtype, capacity):
     ub = _tile(dtype, capacity - 1, tla.AddressSpace.ub)
     with pytest.raises(tla.TlaCoreAPIError, match=f"requires a static {capacity}-element UB window"):
         _add_registers.dump_mlir(type_args=(ub, ub, False, tla.arch.VLx2))
+
+
+@pytest.mark.parametrize("dtype,component", [(tla.ComplexFloat16, tla.Float16), (tla.ComplexFloat32, tla.Float32)])
+@pytest.mark.parametrize("wide", [False, True])
+@pytest.mark.parametrize(
+    "op,form",
+    [
+        ("add", "vv"),
+        ("sub", "vv"),
+        ("mul", "vv"),
+        ("mul", "vs"),
+        ("mul", "sv"),
+        ("div", "vs"),
+        ("div", "sv"),
+        ("abs", "vv"),
+    ],
+)
+def test_complex_arithmetic(dtype, component, wide, op, form):
+    length = tla.arch.VLx2 if wide else None
+    size = (4096 if wide else 2048) // dtype.width
+    src = _tile(dtype, size)
+    dst = _tile(component if op == "abs" else dtype, size)
+    scalar_multiply = op == "mul" and form != "vv"
+    args = (src, src, dst, op, length, form, 3, component(1.25), component(-0.5))
+    ir = complex_arithmetic_kernel.dump_mlir(type_args=args)
+    mnemonic = "add_x2" if wide and op == "add" else op
+    if scalar_multiply:
+        mnemonic = "complex_muls"
+    (operation,) = [line for line in ir.splitlines() if f"tla.{mnemonic} " in line]
+    expected = component.dtype if op == "abs" else dtype.dtype
+    ty = f"!tla.vector_x2<{expected}>" if wide and op != "abs" else f"!tla.vector<{size}x{expected}>"
+    assert f"mask !tla.mask<{size}> -> {ty}" in operation
+    assert ("tla.full " in ir) == (form != "vv" and not scalar_multiply)
+
+
+@tla.kernel
+def _complex_extrema(ub: tla.Tensor, maximum: tla.Constexpr, scalar: tla.Constexpr):
+    with tla.vector():
+        with tla.vec.func(mode="simd"):
+            value = ub.load()
+            if tla.const_expr(scalar):
+                other = ub.element_type(1, 0)
+            else:
+                other = value
+            if tla.const_expr(maximum):
+                tla.max(value, other)
+            else:
+                tla.min(value, other)
+
+
+@pytest.mark.parametrize("dtype", [tla.ComplexFloat16, tla.ComplexFloat32])
+@pytest.mark.parametrize("maximum", [True, False])
+@pytest.mark.parametrize("scalar", [True, False])
+def test_complex_extrema_are_rejected(dtype, maximum, scalar):
+    ub = _tile(dtype, 7, tla.AddressSpace.ub)
+    with pytest.raises(tla.TlaCoreAPIError, match="complex VectorSSA"):
+        _complex_extrema.dump_mlir(type_args=(ub, maximum, scalar))

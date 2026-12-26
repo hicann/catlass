@@ -22,7 +22,7 @@ Shared description and constraints are in [tla.Tensor.store](index.md#tla-tensor
 
 Write a vector to UB that is aligned as this `store_dist` requires. Omitting `params` is `DIST_NORM`.
 
-Aligned complex stores use a contiguous rank-1 `RowMajor` UB tile of the source dtype with `DIST_NORM` and `POST_MODE_NORMAL`. A 1 VL store uses the static valid length. A 2 VL store interleaves the real and imaginary registers before writing back to UB. It uses a tile of 128 `ComplexFloat16` or 64 `ComplexFloat32` elements. An explicit `mask` has one lane per complex element, with 128 or 64 lanes respectively. Omitting it enables all lanes. [Complex register layout](../../../kernel_development/core_concepts/reg_tensor.md#complex-register-layout)
+Complex stores use `DIST_NORM` and a contiguous rank-1 `RowMajor` UB tile of the source dtype. Both register lengths support NORMAL and UPDATE. The mask has one lane per complex element. A 1 VL store uses the static valid length when the mask is omitted. A 2 VL store interleaves the component registers and accepts 128 `ComplexFloat16` or 64 `ComplexFloat32` elements. An omitted 2 VL mask enables all lanes. For 2 VL UPDATE, the byte stride must be a multiple of 32. The second group begins at the lesser of the stride and the single-register capacity in elements. [Complex register layout](../../../kernel_development/core_concepts/reg_tensor.md#complex-register-layout)
 
 ## Parameters
 
