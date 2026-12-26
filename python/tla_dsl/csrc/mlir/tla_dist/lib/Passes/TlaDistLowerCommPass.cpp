@@ -355,8 +355,8 @@ public:
             calleeName = "shmem_" + transport.str() + "_" + direction.str();
             if (action)
                 calleeName += "_" + action.getValue().str();
-            if (auto order = operation.getOrderAttr(); order && order.getInt() != 0)
-                calleeName += order.getInt() == 0b101 ? "_ro" : "_so";
+            if (auto odr = operation.getOdrAttr(); odr && odr.getInt() != 0)
+                calleeName += odr.getInt() == 0b101 ? "_ro" : "_so";
             if (operation.getFenceAttr())
                 calleeName += "_fence";
             if (!srcDesc.elementType.isF32())

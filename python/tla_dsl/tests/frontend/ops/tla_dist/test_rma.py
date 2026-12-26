@@ -14,7 +14,7 @@ from __future__ import annotations
 import pytest
 
 from catlass import tla, tla_dist
-from catlass.execution_lowering import TlaLoweringError
+from catlass.execution_lowering import TlaLoweringError, UnsupportedExecutionLowering
 from catlass.runtime import TlaCoreAPIError
 
 
@@ -99,6 +99,90 @@ def test_mte_gm_to_gm_uses_explicit_event_id(mode, event_id, expected):
     assert 'transport = "mte"' in line
     assert f"event_id = {expected} : i32" in line
     assert "operandSegmentSizes" not in text
+
+
+@pytest.mark.parametrize("odr_mode", list(tla_dist.params.Order))
+@pytest.mark.parametrize("fence", [False, True])
+@pytest.mark.parametrize("mode", ["get", "put"])
+def test_udma_op_config(mode, odr_mode, fence):
+    config = tla_dist.params.UDMAOpConfig(cqe=1, se=0, fence=fence, odr=odr_mode)
+    line = _copy_line(_ir(mode=mode, params_type=tla_dist.params.UDMARemoteCopyParams, op_config=config))
+    assert "cqe" not in line and "se" not in line
+    assert ("odr =" in line) == bool(odr_mode)
+    if odr_mode is not tla_dist.params.Order.NO:
+        assert f"odr = {odr_mode.value} : i32" in line
+    assert ("fence" in line) == fence
+
+
+def test_udma_op_config_is_frozen_and_validated():
+    params = tla_dist.params
+    for value in (2, 2.0, tla.Float32(2)):
+        with pytest.raises(ValueError, match="cqe"):
+            params.UDMAOpConfig(cqe=value)
+    for value in (1, 1.0, tla.Int32(1)):
+        with pytest.raises(ValueError, match="se"):
+            params.UDMAOpConfig(se=value)
+    with pytest.raises(TypeError, match="params.Order"):
+        params.UDMAOpConfig(odr=5)
+    with pytest.raises(TypeError, match="fence"):
+        params.UDMAOpConfig(fence=1)
+    assert params.UDMARemoteCopyParams().op_config == params.UDMAOpConfig(cqe=1)
+    with pytest.raises(AttributeError):
+        params.UDMAOpConfig().fence = True
+
+
+@pytest.mark.parametrize(
+    "action,cqe",
+    [(tla_dist.params.Action.DEFER, 1), (tla_dist.params.Action.IMMEDIATE, 0), (tla_dist.params.Action.SUBMIT, 0)],
+)
+def test_udma_action_requires_matching_cqe(action, cqe):
+    @tla.kernel
+    def kernel(dst: tla.Tensor, src: tla.Tensor, workspace: tla.Tensor):
+        with tla.vector():
+            state = tla_dist.params.SubmitState() if action is not tla_dist.params.Action.IMMEDIATE else None
+            params = tla_dist.params.UDMARemoteCopyParams(
+                ub_workspace=workspace,
+                event_id=0,
+                action=action,
+                submit_state=state,
+                op_config=tla_dist.params.UDMAOpConfig(cqe=cqe),
+            )
+            tla_dist.get_nbi(dst, src, 1, params)
+
+    with pytest.raises(UnsupportedExecutionLowering, match="cqe"):
+        kernel.dump_mlir(type_args=(_tensor(), _tensor(), _tensor(space=tla.AddressSpace.ub)))
+
+
+def test_udma_action_default_cqe():
+    assert tla_dist.params.UDMARemoteCopyParams().op_config.cqe == 1
+
+
+def test_udma_batch_action_defaults_cqe():
+    @tla.kernel
+    def kernel(dst: tla.Tensor, src: tla.Tensor, workspace: tla.Tensor):
+        with tla.vector():
+            state = tla_dist.params.SubmitState()
+            defer = tla_dist.params.UDMARemoteCopyParams(
+                ub_workspace=workspace,
+                event_id=0,
+                action=tla_dist.params.Action.DEFER,
+                submit_state=state,
+            )
+            submit = tla_dist.params.UDMARemoteCopyParams(
+                ub_workspace=workspace,
+                event_id=0,
+                action=tla_dist.params.Action.SUBMIT,
+                submit_state=state,
+            )
+            assert defer.op_config.cqe == 0
+            assert submit.op_config.cqe == 1
+            tla_dist.get_nbi(dst, src, 1, defer)
+            tla_dist.get_nbi(dst, src, 1, submit)
+
+    text = kernel.dump_mlir(type_args=(_tensor(), _tensor(), _tensor(space=tla.AddressSpace.ub)))
+    lines = [line for line in text.splitlines() if "tla_dist.get_nbi" in line]
+    assert 'action = "defer"' in lines[0] and "cqe" not in lines[0] and "se" not in lines[0]
+    assert 'action = "submit"' in lines[1] and "cqe" not in lines[1] and "se" not in lines[1]
 
 
 @pytest.mark.parametrize("operand", ["src", "dst"])
@@ -226,6 +310,7 @@ def test_udma_batch_shares_state_and_workspace(mode, compile_ir):
                     event_id=3,
                     action=tla_dist.params.Action.DEFER if i == 0 else tla_dist.params.Action.SUBMIT,
                     submit_state=state,
+                    op_config=tla_dist.params.UDMAOpConfig(cqe=0 if i == 0 else 1),
                 )
                 shape = tla.make_shape(4, 16)
                 coord = tla.make_coord(i, 0)

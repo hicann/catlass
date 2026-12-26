@@ -11,7 +11,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from enum import Enum
+from enum import Enum, IntEnum
 
 from catlass import runtime as _runtime
 from catlass import tla
@@ -74,6 +74,40 @@ class Action(Enum):
     SUBMIT = 2
 
 
+class Order(IntEnum):
+    """UDMA WQE ordering domain restriction used by SHMEM ``odr``."""
+
+    NO = 0b000
+    RO = 0b101
+    SO = 0b110
+
+
+@dataclass(frozen=True)
+class UDMAOpConfig:
+    """Compile-time UDMA WQE configuration.
+
+    ``cqe`` enables completion queue event generation. ``se`` is the
+    solicited-event enable field, which SHMEM currently reserves and requires
+    to remain 0. ``fence`` controls the WQE fence bit. ``odr`` selects the
+    ordering domain restriction used by SHMEM.
+    """
+
+    cqe: int = 1
+    se: int = 0
+    fence: bool = False
+    odr: Order = Order.NO
+
+    def __post_init__(self):
+        if type(self.cqe) is not int or self.cqe not in (0, 1):
+            raise ValueError("cqe must be an integer equal to 0 or 1")
+        if type(self.se) is not int or self.se != 0:
+            raise ValueError("se is reserved and must be the integer 0")
+        if type(self.odr) is not Order:
+            raise TypeError("odr must be a params.Order member")
+        if type(self.fence) is not bool:
+            raise TypeError("fence must be a bool")
+
+
 # Device control flow accepts dataclass constructors. Keep the handle opaque
 # so tracing does not treat its owner or SSA value as loop-carried fields.
 @dataclass(init=False, eq=False, repr=False)
@@ -112,6 +146,9 @@ class UDMARemoteCopyParams(RemoteCopyParams):
     Count 256 MiB chunks per contiguous tile or per row for strided tiles.
     Keep the batch below the SQ depth.
     Concurrent batches need separate queues, states, events and UB regions.
+
+    If ``op_config`` is omitted, immediate and submit operations use CQE=1,
+    while defer operations use CQE=0, matching the SHMEM overload defaults.
     """
 
     atomic_mode: tla.params.AtomicMode = tla.params.AtomicMode.NONE
@@ -120,6 +157,7 @@ class UDMARemoteCopyParams(RemoteCopyParams):
     event_id: int | None = None
     action: Action = field(default=Action.IMMEDIATE, kw_only=True)
     submit_state: SubmitState | None = field(default=None, kw_only=True)
+    op_config: UDMAOpConfig | None = field(default=None, kw_only=True)
 
     def __post_init__(self):
         if type(self.action) is not Action:
@@ -129,10 +167,17 @@ class UDMARemoteCopyParams(RemoteCopyParams):
                 raise ValueError("IMMEDIATE requires submit_state=None")
         elif type(self.submit_state) is not SubmitState:
             raise TypeError("DEFER and SUBMIT require a SubmitState")
+        if self.op_config is None:
+            object.__setattr__(self, "op_config", UDMAOpConfig(cqe=0 if self.action is Action.DEFER else 1))
+        elif type(self.op_config) is not UDMAOpConfig:
+            raise TypeError("op_config must be a params.UDMAOpConfig")
+        expected_cqe = 0 if self.action is Action.DEFER else 1
+        if self.op_config.cqe != expected_cqe:
+            raise ValueError(f"{self.action.name} requires op_config.cqe={expected_cqe}")
 
     def __setattr__(self, name, value):
         # Assigning in a device branch would change the parameters for both traced paths.
-        if name in ("action", "submit_state") and name in self.__dict__:
+        if name in ("action", "submit_state", "op_config") and name in self.__dict__:
             raise AttributeError(f"{name} is fixed at construction; use separate UDMA parameters")
         super().__setattr__(name, value)
 
@@ -150,10 +195,12 @@ class RDMARemoteCopyParams(RemoteCopyParams):
 __all__ = [
     "Action",
     "MTERemoteCopyParams",
+    "Order",
     "RDMARemoteCopyParams",
     "RemoteCopyParams",
     "SignalParams",
     "SubmitState",
     "SyncParams",
+    "UDMAOpConfig",
     "UDMARemoteCopyParams",
 ]

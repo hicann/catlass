@@ -15,7 +15,7 @@ import inspect
 import pytest
 
 from catlass import tla, tla_dist
-from catlass.execution_lowering import TlaLoweringError
+from catlass.execution_lowering import TlaLoweringError, UnsupportedExecutionLowering
 from catlass.runtime import TlaCoreAPIError
 
 
@@ -43,6 +43,66 @@ def _assert_constant_operand(ir, op, index, value, dtype):
 
 def test_quiet_signature():
     assert tuple(inspect.signature(tla_dist.quiet).parameters) == ("pe", "params", "loc")
+
+
+def test_has_credit_signature():
+    assert tuple(inspect.signature(tla_dist.has_credit).parameters) == ("pe", "wqe_bb_cnt", "params", "loc")
+
+
+def test_has_credit_frontend():
+    @tla.kernel
+    def kernel(pe: tla.Int32, blocks: tla.Int64, qp: tla.Int32):
+        with tla.vector():
+            tla_dist.has_credit(pe, blocks, tla_dist.params.UDMARemoteCopyParams(qp_idx=qp))
+
+    text = kernel.dump_mlir(type_args=(tla.Int32(1), tla.Int64(33), tla.Int32(0)))
+    line = next(line for line in text.splitlines() if "tla_dist.has_credit" in line)
+    assert line.endswith(": i32, i32, i64")
+
+
+def test_has_credit_simt_frontend(compile_ir):
+    @tla.kernel
+    def kernel(pe: tla.Int32, blocks: tla.Int64, qp: tla.Int32):
+        with tla.vector():
+            with tla.vec.func(mode="simt", thread_block_dim=32):
+                tla_dist.has_credit(pe, blocks, tla_dist.params.UDMARemoteCopyParams(qp_idx=qp))
+
+    raw = kernel.dump_mlir(type_args=(tla.Int32(1), tla.Int64(33), tla.Int32(0)))
+    line = next(line for line in raw.splitlines() if "tla_dist.simt_has_credit" in line)
+    assert line.endswith(": i32, i32, i64")
+    assert "tla_dist.simt_has_credit" not in compile_ir(raw)
+
+
+def test_udma_op_config_rejects_dynamic_cqe():
+    @tla.kernel
+    def kernel(cqe: tla.Int32):
+        with tla.vector():
+            tla_dist.params.UDMAOpConfig(cqe=cqe)
+
+    with pytest.raises(UnsupportedExecutionLowering, match="cqe"):
+        kernel.dump_mlir(type_args=(tla.Int32(1),))
+
+
+@pytest.mark.parametrize("count", [0, -1, True, 1 << 31])
+def test_has_credit_rejects_invalid_count(count):
+    @tla.kernel
+    def kernel(pe: tla.Int32):
+        with tla.vector():
+            tla_dist.has_credit(pe, count, tla_dist.params.UDMARemoteCopyParams())
+
+    with pytest.raises(TlaLoweringError, match="wqe_bb_cnt"):
+        kernel.dump_mlir(type_args=(tla.Int32(1),))
+
+
+@pytest.mark.parametrize("params", [tla_dist.params.MTERemoteCopyParams(), tla_dist.params.RDMARemoteCopyParams()])
+def test_has_credit_requires_udma(params):
+    @tla.kernel
+    def kernel(pe: tla.Int32):
+        with tla.vector():
+            tla_dist.has_credit(pe, 2, params)
+
+    with pytest.raises(TlaLoweringError, match="requires UDMARemoteCopyParams"):
+        kernel.dump_mlir(type_args=(tla.Int32(1),))
 
 
 @pytest.mark.parametrize("transport", ["rdma", "udma"])

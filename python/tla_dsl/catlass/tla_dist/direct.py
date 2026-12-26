@@ -15,7 +15,7 @@ from enum import IntEnum
 from catlass import core_api as _core
 from catlass._mlir import ir as ir
 from catlass.base_dsl.op import dsl_user_op
-from catlass.base_dsl.typing import Float32, Int32, as_numeric
+from catlass.base_dsl.typing import Bool, Float32, Int32, Int64, Numeric, as_numeric
 from catlass.core_api import IndexLike
 from catlass.execution_lowering import TlaLoweringError
 from catlass.tla.typing import Tensor
@@ -72,6 +72,7 @@ __all__ = [  # noqa: PLE0604 - enum member names are strings.
     "n_pes",
     "team_my_pe",
     "team_n_pes",
+    "has_credit",
     "quiet",
     "quiet_block",
     "quiet_warp",
@@ -113,6 +114,42 @@ def team_my_pe(team: IndexLike, *, loc=None) -> Int32:
 def team_n_pes(team: IndexLike, *, loc=None) -> Int32:
     """Return the number of PEs in team, or -1 for ACLSHMEM_TEAM_INVALID."""
     return _pe_query("team_n_pes", team, loc=loc)
+
+
+def _credit_count_operand(count: IndexLike, loc: ir.Location | None) -> ir.Value:
+    count = _core._resolve_bound_value(count)
+    value = count.value if isinstance(count, Numeric) else count
+    if (
+        isinstance(count, Bool)
+        or isinstance(value, bool)
+        or (isinstance(value, ir.Value) and ir.IntegerType.isinstance(value.type) and value.type.width == 1)
+    ):
+        raise TlaLoweringError("wqe_bb_cnt must be an integer, got a boolean")
+    if isinstance(value, int) and not 0 < value < 1 << 31:
+        raise TlaLoweringError("wqe_bb_cnt must be an integer in [1, 2^31)")
+    return _as_integer_value("tla_dist.has_credit", count, Int64, loc=loc)
+
+
+@dsl_user_op
+def has_credit(
+    pe: IndexLike,
+    wqe_bb_cnt: IndexLike,
+    params: UDMARemoteCopyParams,
+    *,
+    loc=None,
+) -> Bool:
+    """Query whether a UDMA queue has room for the requested WQE blocks."""
+    name = "tla_dist.has_credit"
+    if _require_scalar_or_simt_region(name):
+        qp = _simt_qp_operand(name, params, loc)
+        name = "tla_dist.simt_has_credit"
+    else:
+        if not isinstance(params, UDMARemoteCopyParams):
+            raise TlaLoweringError(f"{name} requires UDMARemoteCopyParams")
+        qp = _qp_operand(name, params.qp_idx, loc)
+    operands = [_pe_operand(name, pe, loc), qp, _credit_count_operand(wqe_bb_cnt, loc)]
+    op = _create_dist_op(name, operands=operands, results=[ir.IntegerType.get_signless(1)], loc=loc)
+    return Bool(op.results[0])
 
 
 @dsl_user_op

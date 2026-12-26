@@ -37,6 +37,7 @@ from ._rma_types import REMOTE_COPY_TYPES
 from .params import (
     Action,
     MTERemoteCopyParams,
+    Order,
     RDMARemoteCopyParams,
     RemoteCopyParams,
     UDMARemoteCopyParams,
@@ -232,6 +233,10 @@ def _build_blocking_copy(direction, dst, src, pe, params, loc):
         qp = _qp_operand(name, params.qp_idx, loc)
         if isinstance(params, UDMARemoteCopyParams) and params.action is not Action.IMMEDIATE:
             raise TlaLoweringError(f"{name} requires Action.IMMEDIATE for blocking copies")
+        if isinstance(params, UDMARemoteCopyParams):
+            config = params.op_config
+            if config.cqe != 1 or config.se != 0 or config.odr is not Order.NO or config.fence:
+                raise TlaLoweringError(f"{name} supports only the default UDMAOpConfig for blocking copies")
     else:
         raise TlaLoweringError(f"{name} requires MTERemoteCopyParams, UDMARemoteCopyParams or RDMARemoteCopyParams")
     if params.atomic_mode != AtomicMode.NONE:
@@ -350,9 +355,15 @@ def _build_nbi(direction, dst, src, pe, params, loc):
     elif params.ub_workspace is not None or params.event_id is not None:
         raise TlaLoweringError(f"{name} does not accept ub_workspace or event_id for direct UB transfers")
 
-    if isinstance(params, UDMARemoteCopyParams) and params.action is not Action.IMMEDIATE:
-        attrs["action"] = ir.StringAttr.get(params.action.name.lower())
-        operands.append(params.submit_state._operand())
+    if isinstance(params, UDMARemoteCopyParams):
+        config = params.op_config
+        if config.fence:
+            attrs["fence"] = ir.UnitAttr.get()
+        if config.odr is not Order.NO:
+            attrs["odr"] = ir.IntegerAttr.get(ir.IntegerType.get_signless(32), config.odr.value)
+        if params.action is not Action.IMMEDIATE:
+            attrs["action"] = ir.StringAttr.get(params.action.name.lower())
+            operands.append(params.submit_state._operand())
 
     if compact:
         if route != ("ub", "gm"):

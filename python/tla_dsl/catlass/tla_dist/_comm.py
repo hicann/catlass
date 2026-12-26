@@ -20,7 +20,7 @@ from catlass.execution_lowering import TlaLoweringError
 from catlass.params import AtomicMode
 from catlass.tla.typing import Tensor
 
-from .params import Action, UDMARemoteCopyParams
+from .params import Action, UDMAOpConfig, UDMARemoteCopyParams
 
 # ACLSHMEM_MAX_QP_NUM in SHMEM's include/host/shmem_host_def.h.
 _ACLSHMEM_MAX_QP_NUM = 56
@@ -107,6 +107,7 @@ def _simt_qp_operand(name: str, params: UDMARemoteCopyParams, loc: ir.Location |
         or params.ub_workspace is not None
         or params.event_id is not None
         or params.action is not Action.IMMEDIATE
+        or params.op_config != UDMAOpConfig()
     ):
         raise TlaLoweringError(f"{name}: only qp_idx may be set for SIMT UDMA")
     return _qp_operand(name, params.qp_idx, loc)

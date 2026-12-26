@@ -19,7 +19,7 @@ enum class UDMAAction
     Submit
 };
 
-template <uint32_t Order, bool Fence>
+template <bool Fence, uint32_t Order>
 struct UdmaConfig {
     static inline constexpr aclshmemx_udma_op_config_t signaled{1U, 0U, Fence, Order};
     static inline constexpr aclshmemx_udma_op_config_t deferred{0U, 0U, Fence, Order};
@@ -27,7 +27,7 @@ struct UdmaConfig {
 
 template <
     typename T, bool Get, bool Rdma, UDMAAction Action = UDMAAction::Immediate,
-    typename Config = UdmaConfig<ACLSHMEMX_UDMA_ODR_NO, false>>
+    typename Config = UdmaConfig<false, ACLSHMEMX_UDMA_ODR_NO>>
 CATLASS_DEVICE void submitTile(
     memref_t<__gm__ T, 2>* src, memref_t<__gm__ T, 2>* dst, const TensorDesc& srcDesc, const TensorDesc& dstDesc,
     __ubuf__ uint8_t* scratch, int32_t pe, int32_t qp_idx, int32_t event, aclshmemx_submit_state_t* state = nullptr)
@@ -284,13 +284,13 @@ static_assert(ACLSHMEM_UDMA_DATA_MOVER_WQE_SIZE == 64);
             pe, qpIdx, event);                                                                                      \
     }
 
-#define REGISTER_UDMA_ACTION(Name, Type, Get, Action, Order, Fence)                                                 \
+#define REGISTER_UDMA_ACTION(Name, Type, Get, Action, Fence, Order)                                                 \
     [aicore] __attribute__((always_inline)) void _mlir_ciface_##Name(                                               \
         memref_t<__gm__ Type, 2>* src, memref_t<__gm__ Type, 2>* dst, memref_t<__ubuf__ uint8_t, 1>* ub,            \
         DESC_ABI_PARAMS(src), DESC_ABI_PARAMS(dst), int32_t pe, int32_t qpIdx, int32_t event,                       \
         aclshmemx_submit_state_t* state)                                                                            \
     {                                                                                                               \
-        submitTile<Type, Get, false, UDMAAction::Action, UdmaConfig<Order, Fence>>(                                 \
+        submitTile<Type, Get, false, UDMAAction::Action, UdmaConfig<Fence, Order>>(                                 \
             src, dst, TENSOR_DESC_12(src), TENSOR_DESC_12(dst), reinterpret_cast<__ubuf__ uint8_t*>(localAddr(ub)), \
             pe, qpIdx, event, state);                                                                               \
     }
@@ -324,24 +324,24 @@ static_assert(ACLSHMEM_UDMA_DATA_MOVER_WQE_SIZE == 64);
         shmemRemotePutUbToGm<T, true>(src, dst, TENSOR_DESC_12(src), TENSOR_DESC_12(dst), pe);                        \
     }
 
-#define REGISTER_UDMA_COPIES(T, suffix, Order, Fence)                                                               \
-    REGISTER_NETWORK_COPY(shmem_udma_get##suffix, T, true, false, UDMAAction::Immediate, UdmaConfig<Order, Fence>)  \
-    REGISTER_NETWORK_COPY(shmem_udma_put##suffix, T, false, false, UDMAAction::Immediate, UdmaConfig<Order, Fence>) \
-    REGISTER_UDMA_ACTION(shmem_udma_get_defer##suffix, T, true, Defer, Order, Fence)                                \
-    REGISTER_UDMA_ACTION(shmem_udma_get_submit##suffix, T, true, Submit, Order, Fence)                              \
-    REGISTER_UDMA_ACTION(shmem_udma_put_defer##suffix, T, false, Defer, Order, Fence)                               \
-    REGISTER_UDMA_ACTION(shmem_udma_put_submit##suffix, T, false, Submit, Order, Fence)
+#define REGISTER_UDMA_COPIES(T, suffix, Fence, Order)                                                               \
+    REGISTER_NETWORK_COPY(shmem_udma_get##suffix, T, true, false, UDMAAction::Immediate, UdmaConfig<Fence, Order>)  \
+    REGISTER_NETWORK_COPY(shmem_udma_put##suffix, T, false, false, UDMAAction::Immediate, UdmaConfig<Fence, Order>) \
+    REGISTER_UDMA_ACTION(shmem_udma_get_defer##suffix, T, true, Defer, Fence, Order)                                \
+    REGISTER_UDMA_ACTION(shmem_udma_get_submit##suffix, T, true, Submit, Fence, Order)                              \
+    REGISTER_UDMA_ACTION(shmem_udma_put_defer##suffix, T, false, Defer, Fence, Order)                               \
+    REGISTER_UDMA_ACTION(shmem_udma_put_submit##suffix, T, false, Submit, Fence, Order)
 
 #define RMA_TYPE(mlirName, T, suffix)                                       \
     REGISTER_MTE_GM_COPY(get, T, true)                                      \
     REGISTER_MTE_GM_COPY(put, T, false)                                     \
     REGISTER_SHMEM_DIRECT_COPY(T)                                           \
-    REGISTER_UDMA_COPIES(T, suffix, ACLSHMEMX_UDMA_ODR_NO, false)           \
-    REGISTER_UDMA_COPIES(T, _ro##suffix, ACLSHMEMX_UDMA_ODR_RO, false)      \
-    REGISTER_UDMA_COPIES(T, _so##suffix, ACLSHMEMX_UDMA_ODR_SO, false)      \
-    REGISTER_UDMA_COPIES(T, _fence##suffix, ACLSHMEMX_UDMA_ODR_NO, true)    \
-    REGISTER_UDMA_COPIES(T, _ro_fence##suffix, ACLSHMEMX_UDMA_ODR_RO, true) \
-    REGISTER_UDMA_COPIES(T, _so_fence##suffix, ACLSHMEMX_UDMA_ODR_SO, true) \
+    REGISTER_UDMA_COPIES(T, suffix, false, ACLSHMEMX_UDMA_ODR_NO)           \
+    REGISTER_UDMA_COPIES(T, _ro##suffix, false, ACLSHMEMX_UDMA_ODR_RO)      \
+    REGISTER_UDMA_COPIES(T, _so##suffix, false, ACLSHMEMX_UDMA_ODR_SO)      \
+    REGISTER_UDMA_COPIES(T, _fence##suffix, true, ACLSHMEMX_UDMA_ODR_NO)    \
+    REGISTER_UDMA_COPIES(T, _ro_fence##suffix, true, ACLSHMEMX_UDMA_ODR_RO) \
+    REGISTER_UDMA_COPIES(T, _so_fence##suffix, true, ACLSHMEMX_UDMA_ODR_SO) \
     REGISTER_RDMA_COPIES(T, suffix)
 #include "RemoteCopyTypes.inc"
 #undef RMA_TYPE

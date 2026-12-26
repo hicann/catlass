@@ -27,7 +27,17 @@ def kernel_args(test):
         return value.mark_layout_dynamic() if test.dynamic else value
 
     args = [tensor(test.dst_stride), tensor(test.src_stride)]
-    if test.kernel in (net.batch_get_observe, net.get_then_put):
+    if test.kernel is net.credit_order:
+        args.append(
+            tla.make_fake_tensor(
+                tla.Int32,
+                (1, 5),
+                (5, 1),
+                addrspace=tla.AddressSpace.gm,
+                layout_tag=tla.arch.RowMajor,
+            )
+        )
+    elif test.kernel in (net.batch_get_observe, net.get_then_put):
         args.append(tensor(test.dst_stride))
     args.append(tla.Int32(1))
     if test.kernel is net.empty_copy:
@@ -48,7 +58,13 @@ def test_e2e_kernel_compiles(compile_ir, transport, test):
     raw = test.kernel.dump_mlir(type_args=kernel_args(test))
     lowered = compile_ir(raw, backend="XSCALE" if transport == "rdma" else None)
     assert "tla_dist." not in lowered
-    quiet_count = 2 if test.kernel is net.get_then_put else 3 if test.kernel is net.repeated_quiet else 1
+    quiet_count = (
+        2
+        if test.kernel in (net.get_then_put, net.credit_order)
+        else 3
+        if test.kernel is net.repeated_quiet
+        else 1
+    )
     assert lowered.count(f"call @shmem_{transport}_quiet(") == quiet_count
     if isinstance(test.case, net.MultiSubmitRemoteCase) and test.case.aggregate:
         # Both the round and tile loops must run on device with a single shared state.
@@ -56,8 +72,13 @@ def test_e2e_kernel_compiles(compile_ir, transport, test):
         batch = raw.split("tla_dist.submit_state")[1].split("tla_dist.quiet")[0]
         assert batch.count("scf.for") == 2
         assert "scf.if" in batch
-        for action in ("defer", "submit"):
-            assert lowered.count(f"call @shmem_udma_{test.case.mode}_{action}(") == 1
+        suffixes = ("_ro", "_so_fence") if test.case.ordered else ("", "")
+        for action, suffix in zip(("defer", "submit"), suffixes, strict=True):
+            assert lowered.count(f"call @shmem_udma_{test.case.mode}_{action}{suffix}(") == 1
+        return
+    if test.kernel is net.credit_order:
+        assert lowered.count("call @shmem_udma_put_ro(") == 1
+        assert lowered.count("call @shmem_udma_put_so_fence(") == 1
         return
     expected = {"get", "put"} if test.kernel in (net.mixed_get_put, net.get_then_put) else {test.case.mode}
     directions = {direction for direction in ("get", "put") if f"call @shmem_{transport}_{direction}(" in lowered}

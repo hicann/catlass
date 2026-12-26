@@ -95,12 +95,12 @@ template <typename Op>
 mlir::LogicalResult verifyNbi(Op op)
 {
     auto action = op.getActionAttr();
-    if ((op.getOrderAttr() || op.getFenceAttr()) && op.getTransport() != "udma")
-        return op.emitOpError("order and fence require UDMA");
-    if (auto order = op.getOrderAttr()) {
-        auto value = order.getInt();
+    if ((op.getOdrAttr() || op.getFenceAttr()) && op.getTransport() != "udma")
+        return op.emitOpError("odr and fence require UDMA");
+    if (auto odr = op.getOdrAttr()) {
+        auto value = odr.getInt();
         if (value != 0b000 && value != 0b101 && value != 0b110)
-            return op.emitOpError("expected UDMA order NO (0), RO (5) or SO (6)");
+            return op.emitOpError("expected UDMA odr NO (0), RO (5) or SO (6)");
     }
     auto resources = op.getResources();
     if (action) {

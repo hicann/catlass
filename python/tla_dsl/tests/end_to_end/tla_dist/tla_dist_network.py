@@ -18,6 +18,10 @@ GEOMETRIES = {
     "tail-padded-dynamic": (5, 13, 24, 32, True),
 }
 SENTINEL = -1024.0
+SQ_DEPTH_BB = 8192 * 4
+SQ_GUARD_BB = 10
+EMPTY_SQ_CREDITS = SQ_DEPTH_BB - SQ_GUARD_BB - 1
+POST_QUIET_CREDITS = EMPTY_SQ_CREDITS - 1
 
 
 @dataclass(frozen=True)
@@ -34,6 +38,7 @@ class MultiSubmitRemoteCase(RemoteCase):
     count: int = 2
     rounds: int = 3
     aggregate: bool = False
+    ordered: bool = False
 
 
 @tla.jit
@@ -68,12 +73,19 @@ def submit_remote(dst, src, pe, params, mode: tla.Constexpr[str]):
 def submit_batch(dst, src, pe, params, state, iteration, case: tla.Constexpr[MultiSubmitRemoteCase]):
     shape = tla.make_shape(case.rows, case.columns)
     if tla.const_expr(case.aggregate):
+        if tla.const_expr(case.ordered):
+            defer_config = tla_dist.params.UDMAOpConfig(cqe=0, odr=tla_dist.params.Order.RO)
+            submit_config = tla_dist.params.UDMAOpConfig(cqe=1, fence=True, odr=tla_dist.params.Order.SO)
+        else:
+            defer_config = tla_dist.params.UDMAOpConfig(cqe=0)
+            submit_config = tla_dist.params.UDMAOpConfig(cqe=1)
         defer = tla_dist.params.UDMARemoteCopyParams(
             qp_idx=params.qp_idx,
             ub_workspace=params.ub_workspace,
             event_id=params.event_id,
             action=tla_dist.params.Action.DEFER,
             submit_state=state,
+            op_config=defer_config,
         )
         submit = tla_dist.params.UDMARemoteCopyParams(
             qp_idx=params.qp_idx,
@@ -81,6 +93,7 @@ def submit_batch(dst, src, pe, params, state, iteration, case: tla.Constexpr[Mul
             event_id=params.event_id,
             action=tla_dist.params.Action.SUBMIT,
             submit_state=state,
+            op_config=submit_config,
         )
     for index in tla.range(case.count):
         coord = tla.make_coord(iteration * case.count + index, 0)
@@ -266,6 +279,47 @@ def repeated_quiet(dst: tla.Tensor, src: tla.Tensor, pe: tla.Int32, case: tla.Co
             tla_dist.quiet(pe, params)
 
 
+@tla.kernel
+def credit_order(dst: tla.Tensor, src: tla.Tensor, checks: tla.Tensor, pe: tla.Int32, case: tla.Constexpr[RemoteCase]):
+    control = make_control(case)
+    data = tla_dist.params.UDMARemoteCopyParams(
+        ub_workspace=control,
+        event_id=0,
+        op_config=tla_dist.params.UDMAOpConfig(odr=tla_dist.params.Order.RO),
+    )
+    ready = tla_dist.params.UDMARemoteCopyParams(
+        ub_workspace=control,
+        event_id=0,
+        op_config=tla_dist.params.UDMAOpConfig(fence=True, odr=tla_dist.params.Order.SO),
+    )
+    shape = tla.make_shape(1, case.columns)
+    marker = tla.make_coord(case.rows - 1, 0)
+    with tla.vector():
+        payload_ptr = tla.recast_ptr(dst.ptr, dtype=tla.Int32) + (case.rows - 2) * case.columns
+        if tla.arch.block_idx() == 0 and tla.arch.sub_block_idx() == 0:
+            available = tla_dist.has_credit(pe, POST_QUIET_CREDITS, data)
+            excess = tla_dist.has_credit(pe, EMPTY_SQ_CREDITS + 1, data)
+            backpressured = tla.Int32(0)
+            for index in tla.range(case.rows - 1):
+                coord = tla.make_coord(index, 0)
+                # Do not post a WQE when the queue has no credit. Drain completed requests first.
+                while not tla_dist.has_credit(pe, 1, data):
+                    backpressured = tla.Int32(1)
+                    tla_dist.quiet(pe, data)
+                tla_dist.put_nbi(tla.tile_view(dst, shape, coord), tla.tile_view(src, shape, coord), pe, data)
+            flag = tla.tile_view(dst, shape, marker)
+            tla_dist.put_nbi(flag, tla.tile_view(src, shape, marker), pe, ready)
+            tla_dist.wait(flag, SENTINEL)
+            payload = tla.arch.load_bypass_dcache(payload_ptr)
+            tla_dist.quiet(pe, data)
+            restored = tla_dist.has_credit(pe, POST_QUIET_CREDITS, data)
+            checks[0, 0] = available.to(tla.Int32)
+            checks[0, 1] = excess.to(tla.Int32)
+            checks[0, 2] = backpressured
+            checks[0, 3] = restored.to(tla.Int32)
+            checks[0, 4] = payload
+
+
 def _tensor(tensor, dynamic):
     result = tla.from_dlpack(tensor, layout_tag=tla.arch.RowMajor)
     return result.mark_layout_dynamic() if dynamic else result
@@ -284,7 +338,7 @@ def _run(runtime, allocate, test):
     pe = (runtime.rank + 1) % runtime.world_size
     previous = (runtime.rank - 1) % runtime.world_size
     error = None
-    observed, temporary = None, None
+    observed, temporary, checks = None, None, None
     try:
         source_root = allocate((total_rows + prefix, test.src_stride))
         destination_root = allocate((total_rows + prefix, test.dst_stride))
@@ -297,6 +351,9 @@ def _run(runtime, allocate, test):
         if test.kernel is batch_get_observe:
             observed = runtime.torch.full_like(destination, SENTINEL)
             args.append(_tensor(observed, test.dynamic))
+        elif test.kernel is credit_order:
+            checks = runtime.torch.full((1, 5), -1, dtype=runtime.torch.int32, device=destination.device)
+            args.append(_tensor(checks, False))
         elif test.kernel is get_then_put:
             temporary = allocate((total_rows, test.dst_stride))
             temporary.fill_(SENTINEL)
@@ -322,6 +379,13 @@ def _run(runtime, allocate, test):
         source_rank = pe if case.mode == "get" else previous
         expected[:, :columns] = _source(runtime, source_rank, total_rows, columns)
     runtime.assert_equal(destination, expected)
+    if test.kernel is credit_order:
+        actual = checks.cpu().tolist()[0]
+        expected_backpressure = int(case.rows - 1 > EMPTY_SQ_CREDITS)
+        wanted = [1, 0, expected_backpressure, 1, expected[-2, 0:1].view(runtime.torch.int32).item()]
+        runtime.check_errors(
+            None if actual == wanted else f"initial/excess/backpressured/restored/payload: {actual}, expected {wanted}"
+        )
     if observed is not None:
         runtime.assert_equal(observed, expected)
     if temporary is not None:
@@ -388,6 +452,18 @@ def iter_cases(transport):
                 dynamic=True,
                 offset=True,
             )
+            yield RunCase(
+                f"defer-submit-ordered/{mode}",
+                batch_get_observe if mode == "get" else batch_put,
+                MultiSubmitRemoteCase(2, 13, mode, transport, aggregate=True, ordered=True),
+                16,
+                20,
+                dynamic=True,
+                offset=True,
+            )
+    if transport == "udma":
+        yield RunCase("credit/order", credit_order, RemoteCase(4, 16, "put", transport), 16, 16)
+        yield RunCase("credit/wrap", credit_order, RemoteCase(2 * SQ_DEPTH_BB + 5, 16, "put", transport), 16, 16)
     yield RunCase("ordering/mixed", mixed_get_put, RemoteCase(5, 13, "get", transport), 24, 32, dynamic=True)
     yield RunCase("ordering/dependency", get_then_put, RemoteCase(5, 13, "get", transport), 24, 32, dynamic=True)
     yield RunCase("boundary/ub-offset", remote_copy_ub_offset, RemoteCase(8, 16, "get", transport), 16, 16)

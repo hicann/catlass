@@ -77,6 +77,31 @@ def test_blocking_copy_rejects_udma_batch(action):
         kernel.dump_mlir(type_args=(_view(), _view(), _view(space=tla.AddressSpace.ub)))
 
 
+@pytest.mark.parametrize("direction", ["get", "put"])
+@pytest.mark.parametrize(
+    "config",
+    [
+        tla_dist.params.UDMAOpConfig(odr=tla_dist.params.Order.RO),
+        tla_dist.params.UDMAOpConfig(odr=tla_dist.params.Order.SO),
+        tla_dist.params.UDMAOpConfig(fence=True),
+    ],
+    ids=["ro", "so", "fence"],
+)
+def test_blocking_copy_rejects_udma_ordering_config(direction, config):
+    copy = getattr(tla_dist, direction)
+
+    @tla.kernel
+    def kernel(dst: tla.Tensor, src: tla.Tensor, ub: tla.Tensor):
+        with tla.vector():
+            params = tla_dist.params.UDMARemoteCopyParams(
+                ub_workspace=ub, event_id=1, op_config=config
+            )
+            copy(dst, src, 1, params)
+
+    with pytest.raises(TlaLoweringError, match="default UDMAOpConfig"):
+        kernel.dump_mlir(type_args=(_view(), _view(), _view(space=tla.AddressSpace.ub)))
+
+
 @tla.kernel
 def _exchange(dst: tla.Tensor, src: tla.Tensor, engine: tla.Constexpr, rows: tla.Constexpr, event: tla.Constexpr):
     with tla.vector():
