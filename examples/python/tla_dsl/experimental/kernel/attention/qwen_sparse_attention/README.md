@@ -48,7 +48,7 @@ output = qwen_sparse_attention.run(
 | head 数 | `heads % kv_heads == 0`，当前 `kv_heads = 1`；`heads ≤ 128`，kernel 按 128 个 head 一组切分 task |
 | 选择宽度 | `W ≤ 2051`；`logical_indices` 中的有效下标应满足 `0 ≤ t < pages × P`，越界行为未定义 |
 | dtype | `q`、`k_cache`、`v_cache` 必须为同一 `float16` / `bfloat16`；三个索引张量必须为 `int32` |
-| 张量布局 | `q` 必须连续；`k_cache` 与 `v_cache` 分布在同一个 NPU，允许 `split` 产生的非连续视图，但两者 stride 必须一致 |
+| 张量布局 | `q` 必须连续；`k_cache` 与 `v_cache` 分布在同一个 NPU，shape 和 stride 必须分别相同；实现按两者共同的 block/token stride 访问 cache |
 | 数值行为 | 空行（全部 index 为负）输出精确 0；`softmax_scale` 必须为有限数值 |
 
 ## 使用示例
@@ -62,8 +62,8 @@ import torch_npu  # noqa: F401
 import qwen_sparse_attention
 
 rows, heads, width, page_size, pages = 8, 8, 64, 16, 8
-kv = torch.randn(pages, page_size, 1, 256, dtype=torch.float16, device="npu:0")
-k_cache, v_cache = kv.split(256, dim=-1)
+k_cache = torch.randn(pages, page_size, 1, 256, dtype=torch.float16, device="npu:0")
+v_cache = torch.randn_like(k_cache)
 q = torch.randn(rows, heads, 256, dtype=torch.float16, device="npu:0")
 logical_indices = torch.randint(0, pages * page_size, (rows, width), dtype=torch.int32, device="npu:0")
 block_table = torch.arange(pages, dtype=torch.int32, device="npu:0").reshape(1, pages)

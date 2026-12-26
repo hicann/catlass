@@ -194,7 +194,9 @@ out_val = torch.full((rows, topk), float("-inf"), dtype=torch.bfloat16, device="
 vis_t = tla.from_dlpack(visible, layout_tag=tla.arch.RowMajor)
 off_t = tla.from_dlpack(offsets, layout_tag=tla.arch.RowMajor)
 keys_t = tla.from_dlpack(keys, layout_tag=tla.arch.RowMajor)
-rpart_t = tla.from_dlpack(rpart, layout_tag=tla.arch.RowMajor)
+# S2 以 (row * 8 + shard) * 512 + bin 寻址连续 workspace；
+# DLPack 不支持 rank-3 线性布局，因此按 rank-2 RowMajor 绑定。
+rpart_t = tla.from_dlpack(rpart.view(rows, 8 * 512), layout_tag=tla.arch.RowMajor)
 scal_t = tla.from_dlpack(scal, layout_tag=tla.arch.RowMajor)
 cpart_t = tla.from_dlpack(cpart, layout_tag=tla.arch.RowMajor)
 idx_t = tla.from_dlpack(out_idx, layout_tag=tla.arch.RowMajor)

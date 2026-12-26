@@ -35,18 +35,18 @@ y, scale_y = qbmm_swiglu_mxquant.run(a, scale_a, b, scale_b, in_fp4, out_fp4)
 | `in_fp4` | Input | 标量 | `int` | `0` 表示输入 MXFP8，`1` 表示输入 MXFP4 |
 | `out_fp4` | Input | 标量 | `int` | `0` 表示输出 MXFP8，`1` 表示输出 MXFP4 |
 | `y` | Output | `[M, N/2]`（`out_fp4=0`）或 `[M, N/4]`（`out_fp4=1`） | `uint8` | 量化后的激活结果 |
-| `scale_y` | Output | `[M, N/64, 2]` | `uint8` | 激活结果的 E8M0 缩放因子，逻辑 shape 为 `[M, N/32]` |
+| `scale_y` | Output | `[M, N/128, 2]` | `uint8` | SwiGLU 后宽度为 `N/2`；激活结果的 E8M0 缩放因子逻辑 shape 为 `[M, N/64]` |
 
 ## 约束说明
 
 | 项目 | 约束 |
 | ----- | -------- |
-| 维度 | `M`、`K`、`N` 为正整数；`K % 64 == 0`，`N % 64 == 0` |
+| 维度 | `M`、`K`、`N` 为正整数；`K % 64 == 0`，`N % 128 == 0` |
 | dtype | 所有输入、输出均为 `uint8`；`in_fp4` / `out_fp4` 为 Python `int` 标量 |
 | 布局 | `a` 行优先；`b` 在 FP8 模式下为行优先，FP4 模式下为逻辑 `[K, N]` 列主序打包 |
 | 设备 | 所有张量位于同一 NPU |
 | 尾块 | `M`、`N` 无需按 tile 对齐，kernel 只拷贝有效 extent；`K` 尾块在片内补零；E8M0 缩放因子的 K 组数在 host 侧补齐为 127（中性值 1.0） |
-| 数值 | 缩放因子按 32 元素分组共享；SwiGLU 左半为 silu 分支、右半为门控分支；输出 scale 组按 `N/64` 对齐 |
+| 数值 | 缩放因子按 32 元素分组共享；SwiGLU 左半为 silu 分支、右半为门控分支；输出 scale 按 SwiGLU 后的宽度 `N/2` 每 32 个元素分组，共 `N/64` 个 scale 字节，按两个字节打包 |
 
 ## 使用示例
 
@@ -75,5 +75,5 @@ PY
 执行结果如下，说明样例执行成功：
 
 ```text
-torch.Size([128, 512]) torch.Size([128, 16, 2]) torch.uint8 torch.uint8
+torch.Size([128, 512]) torch.Size([128, 8, 2]) torch.uint8 torch.uint8
 ```

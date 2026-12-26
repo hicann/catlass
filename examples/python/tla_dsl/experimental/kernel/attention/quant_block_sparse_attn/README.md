@@ -95,13 +95,22 @@ import torch
 import torch_npu
 from quant_block_sparse_attn import quant_block_sparse_attn
 
-# 已由调用方完成 MXFP8 量化：q/k/v 为 E4M3FN，scale 为 E8M0 字节
+# 最小自包含输入：E8M0 字节 127 表示 scale=1.0；运行需 Ascend 950。
+batch, q_heads, kv_heads, sq, sk, dim = 1, 2, 1, 256, 256, 64
+q = torch.randn(batch, q_heads, sq, dim, device="npu:0").to(torch.float8_e4m3fn)
+k = torch.randn(batch, kv_heads, sk, dim, device="npu:0").to(torch.float8_e4m3fn)
+v = torch.randn(batch, kv_heads, sk, dim, device="npu:0").to(torch.float8_e4m3fn)
+q_scale = torch.full((batch, q_heads, sq, dim // 64, 2), 127, dtype=torch.uint8, device="npu:0")
+k_scale = torch.full((batch, kv_heads, sk, dim // 64, 2), 127, dtype=torch.uint8, device="npu:0")
+v_scale = torch.full((batch, kv_heads, (sk + 63) // 64, dim, 2), 127, dtype=torch.uint8, device="npu:0")
+sparsity = 0.5
 block = 128
 blocks = (sk + block - 1) // block
 selected = max(1, round(blocks * (1 - sparsity)))
 indices = torch.stack([
-    torch.randperm(blocks)[:selected].sort().values for _ in range((sq + block - 1) // block)
-]).to(torch.int32)[None, None].npu()
+    torch.randperm(blocks, device="npu:0")[:selected].sort().values
+    for _ in range((sq + block - 1) // block)
+]).to(torch.int32)[None, None]
 
 out = quant_block_sparse_attn(
     q, k, v, indices, [block, block],
